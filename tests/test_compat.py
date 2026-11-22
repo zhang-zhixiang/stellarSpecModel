@@ -1,0 +1,37 @@
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from stellarSpecModel.SpecGrid import SpecGrid
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_core_import_is_light():
+    code = (
+        "import sys; import stellarSpecModel;"
+        "from stellarSpecModel import SpecGrid, SpecModel;"
+        "from stellarSpecModel.SpecGrid import SpecGrid as LegacyGrid;"
+        "print('pyphot' in sys.modules, 'tables' in sys.modules, 'spectool' in sys.modules)"
+    )
+    result = subprocess.run([sys.executable, '-c', code], cwd=ROOT,
+                            capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == 'False False False'
+
+
+def test_legacy_names_are_lazy_attributes():
+    import stellarSpecModel
+    assert stellarSpecModel.__version__
+    assert stellarSpecModel.SpecModel.__name__ == 'SpecModel'
+    from stellarSpecModel.SpecGrid import SpecGrid
+    assert SpecGrid.__name__ == 'SpecGrid'
+
+
+def test_specgrid_shape_and_validation(tiny_grid):
+    assert tiny_grid.shape == (3, 2, 2)
+    assert tiny_grid.ndim == 3
+    with pytest.raises(ValueError):
+        SpecGrid(tiny_grid.wave, tiny_grid.axes, tiny_grid.axis_names,
+                 tiny_grid.flux_tensor[..., :-1])
