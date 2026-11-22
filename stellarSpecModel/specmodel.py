@@ -5,8 +5,7 @@ import numpy as np
 from pathlib import Path
 from scipy.interpolate import RegularGridInterpolator
 from tqdm.auto import tqdm
-from spectool import pyrebin
-from .SpecGrid import SpecGrid
+from .grid import SpecGrid
 from .excepts import AliasAlreadyExistsError
 from . import config
 from . import registry
@@ -37,7 +36,7 @@ class SpecModel:
         modelRegistry.refresh_status()
         
         if kind:
-            valid_kinds = ["official", "local", "derived", "alias"]
+            valid_kinds = ["official", "local", "derived", "alias", "archive"]
             if kind not in valid_kinds:
                 raise ValueError(f"Invalid kind '{kind}'. Must be one of {valid_kinds}")
             models = [m for m in modelRegistry.list_all_models() if m.get("kind") == kind]
@@ -108,9 +107,11 @@ class SpecModel:
         loaded_grid = SpecGrid.from_hdf5(filepath, lazy=lazy)
         return cls(loaded_grid)
 
-    def _generate_cache_key(self, select: dict, wavelength: dict) -> str:
+    def _generate_cache_key(self, select: dict, wavelength: dict,
+                            parent_fingerprint: str | None = None) -> str:
         """
-        Generate a unique hash fingerprint based on the normalized select and wavelength.
+        Generate a unique hash fingerprint based on the normalized select,
+        wavelength and (optionally) the parent grid fingerprint.
         """
         # Normalize select
         norm_select = {}
@@ -134,7 +135,8 @@ class SpecModel:
 
         fingerprint = {
             "selection": norm_select,
-            "wavelength": norm_wave
+            "wavelength": norm_wave,
+            "parent": parent_fingerprint or "unknown",
         }
         fingerprint_str = json.dumps(fingerprint, sort_keys=True)
         return hashlib.md5(fingerprint_str.encode('utf-8')).hexdigest()
@@ -390,7 +392,8 @@ class SpecModel:
             active_cache_dir = Path(cache_dir).expanduser()
         
         active_cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_hash = self._generate_cache_key(select, wavelength)
+        parent_fingerprint = self._parent_fingerprint()
+        cache_hash = self._generate_cache_key(select, wavelength, parent_fingerprint)
         parent_id = self.grid.metadata.get('id')
         derived_model_id = f"{parent_id}_derived_{cache_hash}"
         cache_filename = f"{derived_model_id}.h5"
@@ -491,6 +494,7 @@ class SpecModel:
         cropped_grid_pars = {param: grid_pars[param][np.ix_(*mask_slice_tuple)] for param in grid_pars}
 
         if new_wave is not None:
+            from spectool import pyrebin
             nflux_tensor = np.full(cropped_mask.shape + (len(new_wave),), np.nan, dtype=cropped_flux.dtype)
             iterator = np.ndindex(cropped_mask.shape)
             if progress:
@@ -512,11 +516,15 @@ class SpecModel:
         new_metadata['id'] = derived_model_id
         new_metadata['is_derived'] = True
         new_metadata['parent'] = parent_id
-        new_metadata['wave_sampling'] = method
+        if new_wave is not None:
+            new_metadata['wave_sampling'] = method
         
+        # 未重采样时保留裁剪后的原始波长网格（new_wave 为 None）
+        final_wave = cropped_wave if new_wave is None else new_wave
+
         # 实例化新的底层网格
         new_grid = SpecGrid(
-            wave=new_wave,
+            wave=final_wave,
             axes=new_axes,
             axis_names=self.grid.axis_names,
             flux_tensor=nflux_tensor,
@@ -550,6 +558,29 @@ class SpecModel:
         modelRegistry.save()
 
         return new_model
+
+    def _parent_fingerprint(self) -> str:
+        """A stable fingerprint of the parent grid content.
+
+        ``grid_hash`` is written by grid-building tools.  Older grids do not
+        have it, so fall back to a cheap structural fingerprint.  The file
+        mtime is included by callers that know the path (see ``load``).
+        """
+        meta = self.grid.metadata
+        if meta.get('grid_hash'):
+            return str(meta['grid_hash'])
+        parts = [
+            str(meta.get('id', '')),
+            str(self.grid.shape),
+            str(self.grid.n_wave),
+            str(meta.get('creation_date', '')),
+        ]
+        return hashlib.md5('|'.join(parts).encode('utf-8')).hexdigest()
+
+    @classmethod
+    def from_archive(cls, archive, **kwargs):
+        """Build/load an archive grid and wrap it in a :class:`SpecModel`."""
+        return cls(SpecGrid.from_archive(archive, **kwargs))
 
     def get_flux(self, **kwargs):
         missing_params = set(self.grid.axis_names) - set(kwargs.keys())

@@ -13,10 +13,16 @@ from .phot_util import load_local_filter
 from . import phot_util
 
 
+def _default_specmodel():
+    """Lazily create (and cache) the legacy default BT-Cond model."""
+    from .SED_model import _default_specmodel as _factory
+    return _factory()
+
+
 class BinarySEDModel:
     def __init__(self, teff1=None, feh1=None, logg1=None, R1=None, 
                  D=None, Av=0.0, teff2=None, feh2=None, logg2=None, R2=None, 
-                 syserr=None, specmodel=stellarSpecModel.BTCond_Model()):
+                 syserr=None, specmodel=None):
         self.teff1 = teff1
         self.feh1 = feh1
         self.logg1 = logg1
@@ -27,6 +33,8 @@ class BinarySEDModel:
         self.feh2 = feh2
         self.logg2 = logg2
         self.R2 = R2
+        if specmodel is None:
+            specmodel = _default_specmodel()
         self.stellar_model = specmodel
         self.syserr = syserr
 

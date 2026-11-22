@@ -6,7 +6,6 @@ It manages official remote models, downloaded local models, derived subsets, and
 """
 
 import json
-import os
 import copy
 from pathlib import Path
 from datetime import datetime
@@ -29,6 +28,7 @@ MODEL_SCHEMA = {
             "local",     # 本地扫描到的外部基础网格
             "derived",   # 用户裁剪/重采样派生的临时或永久网格
             "alias",     # 纯逻辑别名 (无物理文件)
+            "archive",   # 由 archive 模块从公开数据库构建的网格
         ]
     },
     "status": {
@@ -144,7 +144,7 @@ class ModelRegistry:
     def save(self):
         """将合并后的变更写回 user_registry.json"""
         self.user_registry_file.parent.mkdir(parents=True, exist_ok=True)
-        priority = {"official": 0, "local": 1, "derived": 2, "alias": 3}
+        priority = {"official": 0, "archive": 1, "local": 1, "derived": 2, "alias": 3}
         output_models = sorted(
             self.data.values(),
             key=lambda x: (priority.get(x["kind"], 99), x.get('id', ''))
@@ -313,7 +313,7 @@ class ModelRegistry:
 
     def list_base_models(self) -> List[dict]:
         """列出所有基础模型 (official 或 local)"""
-        return copy.deepcopy([m for m in self.data.values() if m["kind"] in ("official", "local")])
+        return copy.deepcopy([m for m in self.data.values() if m["kind"] in ("official", "local", "archive")])
 
     def list_derived_models(self, parent_id: str) -> List[dict]:
         """列出由指定父模型派生出的所有模型"""
@@ -327,7 +327,8 @@ class ModelRegistry:
 
     def scan(self, scan_dir, store_dir: bool = True):
         scan_dir = Path(scan_dir).expanduser().resolve()
-        for h5_file in scan_dir.rglob("*.h5"):
+        candidates = list(scan_dir.rglob("*.h5")) + list(scan_dir.rglob("*.hdf5"))
+        for h5_file in candidates:
             # 扫描只针对物理实体模型
             model = self.parse_h5(h5_file, store_dir=store_dir)
             model_id = model['id']
@@ -366,6 +367,34 @@ class ModelRegistry:
             "parameters": parameters or {},
             "temporary": temporary
         })
+
+    def add_archive(self, model_id: str, filename: str, metadata: dict = None,
+                    archive: str = None, release: str = None,
+                    manifest_hash: str = None, grid_hash: str = None,
+                    temporary: bool = False):
+        """Register a grid built by the archive pipeline."""
+        self.add({
+            "id": model_id,
+            "kind": "archive",
+            "status": "available",
+            "filename": filename,
+            "metadata": metadata or {},
+            "temporary": temporary,
+        })
+        # keep provenance in the record as well (not only inside the HDF5)
+        updates = {}
+        if archive:
+            updates["archive"] = archive
+        if release:
+            updates["release"] = release
+        if manifest_hash:
+            updates["manifest_hash"] = manifest_hash
+        if grid_hash:
+            updates["grid_hash"] = grid_hash
+        if updates:
+            record = self.data[model_id].copy()
+            record.update(updates)
+            self.data[model_id] = record
 
     def add_alias(self, alias_id: str, target_id: str):
         """

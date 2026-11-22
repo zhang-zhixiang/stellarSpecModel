@@ -14,10 +14,21 @@ from .phot_util import filtername2pyphotname
 from .phot_util import fluxes_to_mags, mags_to_fluxes
 
 
+_DEFAULT_SPECMODEL = None
+
+
+def _default_specmodel():
+    """Lazily create (and cache) the legacy default BT-Cond model."""
+    global _DEFAULT_SPECMODEL
+    if _DEFAULT_SPECMODEL is None:
+        _DEFAULT_SPECMODEL = stellarSpecModel.BTCond_Model()
+    return _DEFAULT_SPECMODEL
+
+
 class SEDModel:
     def __init__(self, bands=None, teff=5700, logg=4.5, feh=0.0, 
                  R=1.0, distance=10.0, Av=0.0,
-                 specmodel=stellarSpecModel.BTCond_Model()):
+                 specmodel=None):
         """a class to generate stellar model SED
 
         Args:
@@ -33,6 +44,8 @@ class SEDModel:
         Raises:
             ValueError: if specmodel is not an instance of StellarSpecModel, raise ValueError
         """
+        if specmodel is None:
+            specmodel = _default_specmodel()
         if isinstance(specmodel, stellarSpecModel.StellarSpecModel):
             self.stellar_model = specmodel
         else:
@@ -232,7 +245,7 @@ class SEDModel:
 class ObservedSEDModel(SEDModel):
     def __init__(self, bands=None, teff=5700, logg=4.5, feh=0.0, 
                  R=1.0, distance=10.0, Av=0.0,
-                 specmodel=stellarSpecModel.BTCond_Model(),
+                 specmodel=None,
                  observed_fluxes=None, observed_errors=None,
                  observed_mags=None, observed_mag_errors=None):
         """a class to generate and compare stellar model SED with observed data

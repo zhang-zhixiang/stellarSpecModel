@@ -9,11 +9,25 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 
 cache_PATH = os.getenv('stellarSpecModel_cache_PATH', f'{home_dir}/.stellarSpecModel/cache/')
 grid_PATH = os.getenv('stellarSpecModel_grid_PATH', f'{home_dir}/.stellarSpecModel/grid_data/')
+archive_PATH = os.getenv('stellarSpecModel_archive_PATH', f'{home_dir}/.stellarSpecModel/archive/')
 
 default_registry_file = PACKAGE_DIR / "default_registry.json"
-user_registry_file = f'{home_dir}/.stellarSpecModel/user_registry.json'
+user_registry_file = os.getenv('stellarSpecModel_user_registry', f'{home_dir}/.stellarSpecModel/user_registry.json')
 
 grid_data_dir = os.getenv('stellarSpecModel_grid_PATH', f'{home_dir}/.stellarSpecModel/grid_data/')
+
+#: Downloads smaller than this (bytes) are performed silently by the library API;
+#: larger ones require an explicit ``confirm`` callback (or ``allow_large=True``).
+DOWNLOAD_WARN_BYTES = int(os.getenv('stellarSpecModel_download_warn_bytes', 500 * 1024 ** 2))
+
+#: Soft cap on the size of the in-memory grid built by the archive pipeline.
+GRID_BUILD_MAX_BYTES = int(os.getenv('stellarSpecModel_grid_build_max_bytes', 2 * 1024 ** 3))
+
+#: HTTP user agent.  Some archives (e.g. SVO) appreciate a descriptive UA.
+HTTP_USER_AGENT = os.getenv(
+    'stellarSpecModel_http_user_agent',
+    'stellarSpecModel/1.1 (https://github.com/zzxihep/stellarSpecModel)',
+)
 
 grid_names = {
     # grid_name: (file_name, url, md5)
