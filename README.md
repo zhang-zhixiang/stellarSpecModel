@@ -143,17 +143,95 @@ wave_SED, combined_SED = binary_model.get_SED()
 binary_model.plot(show=True)
 ```
 
+## Archive downloader (v1.1)
+
+`stellarSpecModel` can now discover, download and assemble public spectral
+grids into the same `SpecGrid` / `SpecModel` structures used by the rest of the
+package.  Interpolation is unchanged: archive grids store `log10(surface flux)`
+on a common wavelength grid and expose `teff`, `logg`, `feh` axes.
+
+Supported archives:
+
+| name | source | notes |
+|---|---|---|
+| `bosz2024` | MAST HLSP | recommended first archive; R=500 file is only ~44 KB |
+| `phoenix` | Göttingen / GWDG | PHOENIX-ACES, 6.3 MB per model; default rebin to dln=1e-4 |
+| `btsettl` | SVO | default flavour `bt-settl-cifist` (446 spectra); files are large |
+| `apogee` | SDSS DR17 | H-band cubes of ~0.65 GB; one cube yields ~1300 spectra |
+
+POLLUX is intentionally not automated (its robots policy disallows scripted
+clients and the VO services are offline).
+
+### Command line
+
+```bash
+# what can be downloaded?
+ssm archives
+ssm describe bosz2024          # shows the selectable parameter ranges
+
+# see the selection and the estimated download size, download nothing
+ssm plan bosz2024 --teff 3500:8000 --logg 0:5 --feh -1:0.5 \
+    --resolution R500 --alpha 0 --carbon 0 --vmicro 2
+
+# download + build (asks for confirmation unless --yes)
+ssm build bosz2024 --teff 3500:8000 --logg 0:5 --feh -1:0.5 \
+    --resolution R500 --alpha 0 --carbon 0 --vmicro 2
+
+# registry
+ssm list --kind archive
+ssm info <grid-id>
+```
+
+Running `ssm build bosz2024` with no selection arguments starts an interactive
+prompt that first prints every available parameter range and asks for
+`teff`/`logg`/`metallicity` ranges.  Large downloads always print the number of
+files and the estimated size before starting.
+
+### Python
+
+```python
+from stellarSpecModel import SpecGrid, SpecModel
+
+grid = SpecGrid.from_archive(
+    "bosz2024",
+    teff=(3500, 8000),
+    logg=(0.0, 5.0),
+    metallicity=(-1.0, 0.5),   # alias of feh
+    resolution="R500",
+    alpha=0.0, carbon=0.0, microturbulence=2.0,
+)
+
+model = SpecModel.from_archive(   # same thing, wrapped in a SpecModel
+    "bosz2024", teff=(3500, 8000), logg=(0.0, 5.0), metallicity=(-1.0, 0.5),
+)
+flux = model.get_flux(teff=5700, logg=4.5, feh=0.0)   # erg/s/cm2/AA
+```
+
+Downloads are cached under `~/.stellarSpecModel/archive/<archive>/<release>/`
+and built grids under `~/.stellarSpecModel/grid_data/`.  Both can be moved with
+`stellarSpecModel_archive_PATH` / `stellarSpecModel_grid_PATH`.  Grids are
+registered in the model registry and can be loaded later with
+`SpecModel.get(<grid-id>)`.
+
+Notes:
+
+- Data are downloaded at run time only; this package does not redistribute
+  them.  Please cite the archive papers shown by `ssm citations <archive>`.
+- Archive grids use the archive-native wavelength **range**.  PHOENIX and
+  BT-Settl are down-sampled by default (the native sampling is ~1.5M points);
+  pass `resample={"method": "log", "step": ...}` to change this.
+- Missing parameter combinations (archive holes) are stored as `NaN` and
+  reported by `get_flux`; pass `allow_partial=False` to fail instead.
+- Secondary parameters (`alpha`, `carbon`, `nitrogen`, `vmicro`) are fixed per
+  grid in v1.1; multi-value grid families are planned for v2.
+
 ## Requirements
 
 To run `StellarSpecModel`, the following packages are required:
 
-- `numpy`
-- `pyphot`
-- `matplotlib`
-- `astropy`
-- `extinction`
-- [`spectool`](https://github.com/zhang-zhixiang/spectool)
-- [`selenium`](https://github.com/SeleniumHQ/selenium) (optional, for downloading the grids)
+- `numpy`, `scipy`, `astropy`, `h5py`, `tqdm`, `requests`
+- `pyphot`, `matplotlib`, `extinction`, [`spectool`](https://github.com/zhang-zhixiang/spectool) (only for the SED modules)
+- `selenium` (optional, only for the legacy MARCS/BT-Cond grid downloader)
 
 ## Installation
 
