@@ -7,9 +7,11 @@ from astropy import units as u
 
 _absdir = os.path.dirname(os.path.abspath(__file__))
 _ftablename = os.path.join(_absdir, 'filter_name_table.txt')
-_dic_filternames = dict([i.split() for i in open(_ftablename)])
+with open(_ftablename, encoding='utf-8') as _fh:
+    _dic_filternames = dict(line.split() for line in _fh if line.strip())
 _localfname = os.path.join(_absdir, 'filter_data', 'filter_info.txt')
-_dic_local_f = dict([i.split() for i in open(_localfname)])
+with open(_localfname, encoding='utf-8') as _fh:
+    _dic_local_f = dict(line.split() for line in _fh if line.strip())
 _lib = pyphot.get_library()
 
 
@@ -137,11 +139,14 @@ def flux_to_mag(flux, flux_err, filtername):
     """convert a input flux to magnitude
        unit of flux: erg/s/cm**2/AA
     """
-    if filtername not in _lib.content:
+    try:
+        pyphot_name = filtername2pyphotname(filtername)
+    except ValueError:
         return np.nan, np.nan
-    pyphot_name = filtername2pyphotname(filtername)
+    if pyphot_name not in _lib.content:
+        return np.nan, np.nan
     if 'PS1_' in pyphot_name or 'SDSS_' in pyphot_name or 'GALEX_' in pyphot_name:
-        wave_eff= get_effective_wavelength(pyphot_name)
+        wave_eff = get_effective_wavelength(pyphot_name)
         fnu = convert_f_lambda_to_f_nu(flux, wave_eff)
         mag = -48.6 - 2.5 * np.log10(fnu)
         mag_err = 2.5 * flux_err / (np.log(10) * flux)

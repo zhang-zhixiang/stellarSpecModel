@@ -1,13 +1,14 @@
 import io
 import contextlib
 import pyphot
-import spectool
 import numpy as np
 from extinction import apply
 from extinction import fitzpatrick99
 from astropy import constants as cs
 import matplotlib.pyplot as plt
 from . import stellarSpecModel
+from .specmodel import SpecModel
+from .preprocess.resample import rebin_conserving
 from .phot_util import flux_to_mag as f2m
 from .phot_util import mag_to_flux as m2f
 from .phot_util import filtername2pyphotname
@@ -23,6 +24,20 @@ def _default_specmodel():
     if _DEFAULT_SPECMODEL is None:
         _DEFAULT_SPECMODEL = stellarSpecModel.BTCond_Model()
     return _DEFAULT_SPECMODEL
+
+
+def _eval_specmodel(model, teff, feh, logg):
+    """Evaluate either a modern :class:`SpecModel` or legacy ``StellarSpecModel``."""
+    if isinstance(model, SpecModel):
+        waves = np.asarray(model.wave, dtype=np.float64)
+        axis_names = model.grid.axis_names
+        candidates = {'teff': teff, 'logg': logg, 'feh': feh}
+        kwargs = {k: v for k, v in candidates.items() if k in axis_names}
+        fluxes = np.asarray(model.get_flux(**kwargs), dtype=np.float64).copy()
+        return waves, fluxes
+    waves = np.asarray(model.wavelength, dtype=np.float64)
+    fluxes = np.asarray(model.get_flux(teff, feh, logg), dtype=np.float64).copy()
+    return waves, fluxes
 
 
 class SEDModel:
@@ -46,10 +61,10 @@ class SEDModel:
         """
         if specmodel is None:
             specmodel = _default_specmodel()
-        if isinstance(specmodel, stellarSpecModel.StellarSpecModel):
+        if isinstance(specmodel, (stellarSpecModel.StellarSpecModel, SpecModel)):
             self.stellar_model = specmodel
         else:
-            raise ValueError('specmodel must be an instance of StellarSpecModel')
+            raise ValueError('specmodel must be an instance of StellarSpecModel or SpecModel')
         self.bands = []
         self.filters = {}
         self.eff_waves_SED = []
@@ -110,8 +125,7 @@ class SEDModel:
             self.add_band(band)
 
     def get_SED_spec(self):
-        waves = self.stellar_model.wavelength
-        fluxes = self.stellar_model.get_flux(self.teff, self.feh, self.logg)
+        waves, fluxes = _eval_specmodel(self.stellar_model, self.teff, self.feh, self.logg)
         rat = (self.rad / self.distance * self._rat_rsun_pc) ** 2
         fluxes *= rat
         ext = fitzpatrick99(waves, self.Av, self.Rv)
@@ -124,7 +138,7 @@ class SEDModel:
         for ind, band in enumerate(self.bands):
             wave_filter, transmit = self.filters[band]
             eff_wave = self.eff_waves_SED[ind]
-            flux_interp = spectool.pyrebin.rebin_padvalue(waves, fluxes, wave_filter)
+            flux_interp = rebin_conserving(waves, fluxes, wave_filter)
             widths = np.diff(wave_filter)
             widths = np.append(widths, widths[-1])
             flux_int = np.sum(flux_interp * transmit * widths) / np.sum(transmit * widths)
@@ -161,19 +175,19 @@ class SEDModel:
         if ax is None:
             fig = plt.figure(figsize=(8, 6))
             ax = fig.add_subplot(111)
-            ax.plot(wave_spec, flux_spec, label='Spec')
-            ax.errorbar(wave_sed, fluxe_sed, fmt='o', color='red', ms=5, label='Phot')
-            ax.set_xlabel('wavelength (AA)')
-            ax.set_ylabel('flux (erg/s/cm2/AA)')
-            ax.legend()
-            ax.set_xscale('log')
-            ax.set_yscale('log')
-            ax.set_ylim(ymin, ymax)
-            ax.set_xlim(xmin, xmax)
-            if show is True:
-                plt.show()
-            else:
-                return ax
+        ax.plot(wave_spec, flux_spec, label='Spec')
+        ax.errorbar(wave_sed, fluxe_sed, fmt='o', color='red', ms=5, label='Phot')
+        ax.set_xlabel('wavelength (AA)')
+        ax.set_ylabel('flux (erg/s/cm2/AA)')
+        ax.legend()
+        ax.set_xscale('log')
+        ax.set_yscale('log')
+        ax.set_ylim(ymin, ymax)
+        ax.set_xlim(xmin, xmax)
+        if show is True:
+            plt.show()
+        else:
+            return ax
 
     def _display_pars(self):
         params = [
@@ -273,7 +287,8 @@ class ObservedSEDModel(SEDModel):
         self.obs_fluxes = []
         self.obs_flux_errs = []
         self.sys_errs = []
-        self._add_mere_data(bands, observed_mags, observed_mag_errors, observed_fluxes, observed_errors)
+        if bands is not None and (observed_mags is not None or observed_fluxes is not None):
+            self._add_mere_data(bands, observed_mags, observed_mag_errors, observed_fluxes, observed_errors)
 
     def _add_mere_data(self, bands=None, obs_mags=None, obs_mag_errs=None, obs_fluxes=None, obs_flux_errs=None):
         obs_mags, obs_mag_errs, obs_fluxes, obs_flux_errs = self._complete_obsdata(bands, obs_mags, obs_mag_errs, obs_fluxes, obs_flux_errs)
@@ -282,6 +297,7 @@ class ObservedSEDModel(SEDModel):
             self.obs_mag_errs.append(mag_err)
             self.obs_fluxes.append(flux)
             self.obs_flux_errs.append(flux_err)
+            self.sys_errs.append(0.0)
 
     def add_data(self, bands, obs_mags=None, obs_mag_errs=None, obs_fluxes=None, obs_flux_errs=None):
         """add data to the ObservedSEDModel"""
@@ -290,13 +306,12 @@ class ObservedSEDModel(SEDModel):
         else:
             self.add_bands(bands)
         self._add_mere_data(bands, obs_mags, obs_mag_errs, obs_fluxes, obs_flux_errs)
-        self.sys_errs.append(0.0)
 
     def set_syserr_all(self, sys_err):
-        if isinstance(sys_err, float):
-            self.sys_errs = [sys_err, ] * len(self.bands)
+        if isinstance(sys_err, (int, float)):
+            self.sys_errs = [float(sys_err)] * len(self.bands)
         else:
-            self.sys_errs = sys_err
+            self.sys_errs = list(sys_err)
 
     def _complete_obsdata(self, bands, obs_mags=None, obs_mag_errs=None, obs_fluxes=None, obs_flux_errs=None):
         if obs_mags is None and obs_fluxes is None:
@@ -327,7 +342,9 @@ class ObservedSEDModel(SEDModel):
         """calculate the chi-squared value of the observed data and the model
         """
         fluxes_model = self.get_SED()[1]
-        chisq = np.sum((self.obs_fluxes - fluxes_model)**2/self.obs_flux_errs**2)
+        fluxes_obs = np.asarray(self.obs_fluxes, dtype=float)
+        flux_errs_obs = np.asarray(self.obs_flux_errs, dtype=float)
+        chisq = np.sum((fluxes_obs - fluxes_model) ** 2 / flux_errs_obs ** 2)
         return chisq
 
     def get_log_likelihood(self):

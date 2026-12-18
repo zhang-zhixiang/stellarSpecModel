@@ -4,8 +4,9 @@ from astropy import constants as cs
 import matplotlib.pyplot as plt
 from extinction import apply
 from extinction import fitzpatrick99
-import spectool
 from . import stellarSpecModel
+from .SED_model import _eval_specmodel
+from .preprocess.resample import rebin_conserving
 from .phot_util import fluxes_to_mags as f2ms
 from .phot_util import mags_to_fluxes as m2fs
 from .phot_util import filtername2pyphotname as f2p
@@ -132,8 +133,7 @@ class BinarySEDModel:
         logg = self.logg1
         if logg is None:
             logg = 4.4
-        waves = self.stellar_model.wavelength
-        fluxes = self.stellar_model.get_flux(teff, feh, logg)
+        waves, fluxes = _eval_specmodel(self.stellar_model, teff, feh, logg)
         rat = (self.R1 / self.D * self._rat_rsun_pc) ** 2
         fluxes *= rat
         ext = fitzpatrick99(waves, self.Av, self._Rv)
@@ -151,8 +151,7 @@ class BinarySEDModel:
         logg = self.logg2
         if logg is None:
             logg = 4.4
-        waves = self.stellar_model.wavelength
-        fluxes = self.stellar_model.get_flux(teff, feh, logg)
+        waves, fluxes = _eval_specmodel(self.stellar_model, teff, feh, logg)
         rat = (self.R2 / self.D * self._rat_rsun_pc) ** 2
         fluxes *= rat
         ext = fitzpatrick99(waves, self.Av, self._Rv)
@@ -168,7 +167,7 @@ class BinarySEDModel:
         SED_outs = []
         for ind, band in enumerate(self._bands):
             wave_filter, trans = self.filters[band]
-            flux_interp = spectool.pyrebin.rebin_padvalue(wave_spec, spec, wave_filter)
+            flux_interp = rebin_conserving(wave_spec, spec, wave_filter)
             widths = np.diff(wave_filter)
             widths = np.append(widths, widths[-1])
             flux_int = np.sum(flux_interp * trans * widths) / np.sum(trans * widths)
@@ -290,7 +289,15 @@ class BinarySEDModel:
         fluxes_obs = fluxes_obs[arg]
         fluxerrs_obs = fluxerrs_obs[arg]
         if len(wave_SED1) > 0:
-            ax.errorbar(wave_SED1, wave_SED1 * fluxes_obs, yerr=fluxerrs_obs, fmt='s', label='Observed data', markersize=5, color='k')
+            ax.errorbar(
+                wave_SED1,
+                wave_SED1 * fluxes_obs,
+                yerr=wave_SED1 * fluxerrs_obs,
+                fmt='s',
+                label='Observed data',
+                markersize=5,
+                color='k',
+            )
 
         ax.set_xlabel('wavelength (AA)')
         ax.set_ylabel('lambda * flux (erg/s/cm2)')
