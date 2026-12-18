@@ -71,6 +71,45 @@ def test_get_flux_is_exact_on_nodes(tiny_grid):
     np.testing.assert_allclose(flux, expected, rtol=1e-6)
 
 
+def test_get_flux_exact_node_and_edge_not_poisoned_by_neighbor_hole(tiny_grid, tmp_path):
+    import pytest
+
+    # Poke holes at neighbors of (teff=4000, logg=4.0, feh=0.0):
+    # - (teff=5000, logg=4.0, feh=0.0) -> index (2, 1, 1)
+    # - (teff=4000, logg=2.0, feh=0.0) -> index (1, 0, 1)
+    # - (teff=4000, logg=4.0, feh=-1.0) -> index (1, 1, 0)
+    tiny_grid.flux_tensor[2, 1, 1] = np.nan
+    tiny_grid.flux_tensor[1, 0, 1] = np.nan
+    tiny_grid.flux_tensor[1, 1, 0] = np.nan
+    tiny_grid.valid_mask[2, 1, 1] = False
+    tiny_grid.valid_mask[1, 0, 1] = False
+    tiny_grid.valid_mask[1, 1, 0] = False
+
+    h5_path = tmp_path / "with_holes.h5"
+    tiny_grid.to_hdf5(h5_path)
+
+    for lazy in (False, True):
+        model = SpecModel.load(h5_path, lazy=lazy)
+        try:
+            # 1. Exact valid node (all neighbor corners are NaN) MUST succeed
+            flux_node = model.get_flux(teff=4000.0, logg=4.0, feh=0.0)
+            np.testing.assert_allclose(flux_node, 10.0 ** tiny_grid.flux_tensor[1, 1, 1], rtol=1e-6)
+
+            # 2. Edge interpolation between two valid nodes (teff=3000 & 4000 at exact logg=4.0, feh=0.0)
+            # must NOT be poisoned by holes at logg=2.0 or feh=-1.0
+            flux_edge = model.get_flux(teff=3500.0, logg=4.0, feh=0.0)
+            expected_edge = 10.0 ** (0.5 * (tiny_grid.flux_tensor[0, 1, 1] + tiny_grid.flux_tensor[1, 1, 1]))
+            np.testing.assert_allclose(flux_edge, expected_edge, rtol=1e-6)
+
+            # 3. Querying an actual hole or interpolating into a hole MUST still raise ValueError
+            with pytest.raises(ValueError, match="physical hole"):
+                model.get_flux(teff=5000.0, logg=4.0, feh=0.0)
+            with pytest.raises(ValueError, match="physical hole"):
+                model.get_flux(teff=4500.0, logg=4.0, feh=0.0)
+        finally:
+            model.grid.close()
+
+
 def test_atomic_write_leaves_no_tmp(tiny_grid, tmp_path):
     path = tmp_path / 'grid.h5'
     tiny_grid.to_hdf5(path)

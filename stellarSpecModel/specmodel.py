@@ -605,44 +605,56 @@ class SpecModel:
                 f"Required parameters for this model are: {list(self.grid.axis_names)}"
             )
             
-        query_point = []
+        interp_point = []
         bounding_slices = []
-        local_axes = []
+        interp_axes = []
         
         for param in self.grid.axis_names:
-            val = kwargs[param]
+            val = float(kwargs[param])
             axis_arr = self.grid.axes[param]
-            min_val, max_val = np.min(axis_arr), np.max(axis_arr)
+            min_val, max_val = float(axis_arr[0]), float(axis_arr[-1])
             
             if val < min_val or val > max_val:
                 raise ValueError(
                     f"Parameter '{param}'={val} is outside of the grid range [{min_val}, {max_val}]."
                 )
-            query_point.append(val)
-            
-            # 定位当前参数所在的局部区间（找到紧邻的左右两个网格点）
-            # 假设网格轴是升序排列的
-            idx_left = np.searchsorted(axis_arr, val, side='right') - 1
-            idx_left = int(np.clip(idx_left, 0, len(axis_arr) - 2))
-            idx_right = idx_left + 1
-            
-            # 记录原生 slice 和局部坐标轴
-            bounding_slices.append(slice(idx_left, idx_right + 1))
-            local_axes.append(axis_arr[idx_left:idx_right + 1])
+
+            # 定位当前参数所在区间；若精确命中网格节点则降维直取，避免邻近 NaN 洞污染并减少 I/O
+            idx = int(np.searchsorted(axis_arr, val, side='left'))
+            hit_idx = None
+            if idx < len(axis_arr):
+                v_hi = float(axis_arr[idx])
+                if abs(val - v_hi) <= 1e-9 * max(1.0, abs(v_hi)):
+                    hit_idx = idx
+            if hit_idx is None and idx > 0:
+                v_lo = float(axis_arr[idx - 1])
+                if abs(val - v_lo) <= 1e-9 * max(1.0, abs(v_lo)):
+                    hit_idx = idx - 1
+
+            if hit_idx is not None:
+                bounding_slices.append(hit_idx)
+            else:
+                idx_left = int(np.clip(idx - 1, 0, len(axis_arr) - 2))
+                bounding_slices.append(slice(idx_left, idx_left + 2))
+                interp_axes.append(axis_arr[idx_left:idx_left + 2])
+                interp_point.append(val)
         
         bounding_slices.append(slice(None))
         
         local_flux_tensor = self.grid.flux_tensor[tuple(bounding_slices)]
-        
-        local_interpolator = RegularGridInterpolator(
-            tuple(local_axes), 
-            local_flux_tensor, 
-            method='linear', 
-            bounds_error=True, 
-            fill_value=np.nan
-        )
-        
-        interpolated_flux = local_interpolator([query_point])[0]
+
+        if not interp_axes:
+            interpolated_flux = np.asarray(local_flux_tensor)
+        else:
+            local_interpolator = RegularGridInterpolator(
+                tuple(interp_axes), 
+                local_flux_tensor, 
+                method='linear', 
+                bounds_error=True, 
+                fill_value=np.nan
+            )
+            interpolated_flux = local_interpolator([interp_point])[0]
+
         if np.any(np.isnan(interpolated_flux)):
             raise ValueError(
                 f"The requested parameters {kwargs} fall into a physical hole (invalid model region) in the grid."
