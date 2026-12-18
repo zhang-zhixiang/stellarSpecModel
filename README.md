@@ -1,5 +1,14 @@
 # StellarSpecModel Documentation
 
+> **完整中文文档 / Wiki**：参见 [docs/wiki/Home.md](docs/wiki/Home.md)
+> - [安装、配置与命令补全](docs/wiki/Installation-and-Configuration.md)
+> - [模板下载与网格构建](docs/wiki/Downloading-and-Building-Grids.md)
+> - [跨机迁移与网格注册](docs/wiki/Grid-Management-and-Migration.md)
+> - [SpecModel 插值、派生与波长转换](docs/wiki/SpecModel-and-Derivation.md)
+> - [并行 MCMC 拟合最佳实践](docs/wiki/Parallel-MCMC-Best-Practices.md)
+> - [单星 / 双星 SED 与测光模块](docs/wiki/SED-and-Photometry.md)
+> - [命令行工具 `ssm` 完整参考](docs/wiki/CLI-Reference.md)
+
 ## Overview
 
 `StellarSpecModel` is a Python package to interpolate the stellar spectral grid. Users provide stellar parameters (Teff, FeH, logg), the package will return the corresponding stellar spectrum.
@@ -232,7 +241,7 @@ eval "$(ssm completion zsh)"    # for zsh
 To run `StellarSpecModel`, the following packages are required:
 
 - `numpy`, `scipy`, `astropy`, `h5py`, `tqdm`, `requests`
-- `pyphot`, `matplotlib`, `extinction`, [`spectool`](https://github.com/zhang-zhixiang/spectool) (only for the SED modules)
+- `pyphot`, `matplotlib`, `extinction` (only for the optional SED/photometry modules)
 
 ## Installation
 
