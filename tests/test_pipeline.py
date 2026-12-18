@@ -422,3 +422,42 @@ def test_build_grid_from_raw_decompresses_each_file_only_once(tmp_path, monkeypa
     assert grid.axis_names == ("teff", "logg")
     assert grid.metadata["fixed_parameters"] == {"feh": 0.0, "alpha": 0.0}
     assert np.all(np.isfinite(grid.flux_tensor))
+
+
+def test_export_aria2_validates_save_dir_and_includes_shared_wave(tmp_path):
+    # save_dir=None must raise ValueError cleanly (never NameError)
+    with pytest.raises(ValueError, match="save_dir"):
+        export_aria2(None)  # type: ignore[arg-type]
+
+    # BOSZ 2024 r50000 needs bosz2024_wave_r50000.txt in shared/
+    save_dir = tmp_path / "bosz_r50k"
+    save_dir.mkdir()
+    with TaskQueue(save_dir / "download_state.sqlite3") as q:
+        q.set_meta({"source": "bosz2024", "resolution": "r50000"})
+        q.upsert_tasks(
+            [
+                TaskItem(
+                    task_id="r50000/m+0.00/spec.txt.gz",
+                    url="https://archive.stsci.edu/hlsps/bosz/bosz2024/r50000/m+0.00/spec.txt.gz",
+                    filename="r50000/m+0.00/spec.txt.gz",
+                    params={"teff": 5750.0, "logg": 4.5, "mh": 0.0},
+                    resolution="r50000",
+                )
+            ],
+            source="bosz2024",
+        )
+
+    manifest = export_aria2(save_dir)
+    text = manifest.read_text(encoding="utf-8")
+    assert "bosz2024_wave_r50000.txt" in text
+    assert f"dir={(save_dir / 'shared').resolve().as_posix()}" in text
+    assert "r50000/m+0.00/spec.txt.gz" in text
+
+    # Once shared wave exists on disk, export_aria2 skips re-downloading it
+    shared_file = save_dir / "shared" / "bosz2024_wave_r50000.txt"
+    shared_file.parent.mkdir(parents=True, exist_ok=True)
+    shared_file.write_text("5000.0\n5001.0\n", encoding="utf-8")
+    manifest2 = export_aria2(save_dir)
+    text2 = manifest2.read_text(encoding="utf-8")
+    assert "bosz2024_wave_r50000.txt" not in text2
+    assert "r50000/m+0.00/spec.txt.gz" in text2

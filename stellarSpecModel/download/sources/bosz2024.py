@@ -201,6 +201,13 @@ class BOSZ2024Source:
         items.sort(key=lambda x: x.task_id)
         return items
 
+    def shared_wave_spec(self, resolution: str) -> tuple[str, str] | None:
+        """Return ``(url, filename)`` for the shared wavelength file if needed."""
+        if resolution == "rorig":
+            return None
+        fname = f"bosz2024_wave_{resolution}.txt"
+        return (f"{_BASE}/wavelength_grids/{fname}", fname)
+
     def fetch_shared_wave(
         self,
         resolution: str,

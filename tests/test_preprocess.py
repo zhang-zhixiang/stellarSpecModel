@@ -4,7 +4,13 @@ import pytest
 from stellarSpecModel.excepts import GridBuildError
 from stellarSpecModel.preprocess.builder import GridBuilder, RawSpectrum
 from stellarSpecModel.preprocess.resample import _bin_edges, rebin_conserving, resample_spectrum
-from stellarSpecModel.preprocess.wave import WaveSpec, wave_spec_from_user
+from stellarSpecModel.preprocess.wave import (
+    WaveSpec,
+    air_to_vacuum,
+    to_vacuum,
+    vacuum_to_air,
+    wave_spec_from_user,
+)
 
 
 def _raw(wave, teff, logg, feh):
@@ -153,3 +159,37 @@ def test_zero_policy_floor_keeps_finite_values():
     grid = builder.build()
     assert np.all(np.isfinite(grid.flux_tensor))
     assert grid.valid_mask.all()
+
+
+def test_vacuum_air_conversion_and_mixed_threshold(tiny_grid):
+    from stellarSpecModel.specmodel import SpecModel
+
+    # H-alpha physical check (Ciddor 1996 / IAU)
+    halpha_vac = np.array([6564.614])
+    halpha_air = vacuum_to_air(halpha_vac)
+    assert halpha_air[0] == pytest.approx(6562.800, abs=0.002)
+    np.testing.assert_allclose(air_to_vacuum(halpha_air), halpha_vac, atol=1e-11)
+
+    # Roundtrip across optical + NIR (above the 2000 A air/vac transition step)
+    grid_w = np.geomspace(2001.0, 30000.0, 500)
+    np.testing.assert_allclose(vacuum_to_air(air_to_vacuum(grid_w)), grid_w, atol=1e-10)
+    np.testing.assert_allclose(air_to_vacuum(vacuum_to_air(grid_w)), grid_w, atol=1e-10)
+
+    # Mixed frame: < 2000 A untouched, >= 2000 A converted
+    mixed_w = np.array([1215.67, 1999.9, 2000.0, 6562.801])
+    vac_w = to_vacuum(mixed_w, "mixed", air_threshold_aa=2000.0)
+    assert vac_w[0] == 1215.67
+    assert vac_w[1] == 1999.9
+    assert vac_w[2] > 2000.0
+    assert vac_w[3] == pytest.approx(6564.614, abs=0.002)
+
+    # Vacuum frame leaves wavelengths untouched
+    np.testing.assert_array_equal(to_vacuum(mixed_w, "vacuum"), mixed_w)
+
+    # SpecModel.wave_vacuum respects wave_frame & wave_air_threshold_aa
+    tiny_grid.wave = mixed_w.copy()
+    tiny_grid.flux_tensor = tiny_grid.flux_tensor[..., :4]
+    tiny_grid.metadata["wave_frame"] = "mixed"
+    tiny_grid.metadata["wave_air_threshold_aa"] = 2000.0
+    model = SpecModel(tiny_grid)
+    np.testing.assert_allclose(model.wave_vacuum, vac_w, atol=1e-12)

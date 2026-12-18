@@ -345,6 +345,16 @@ class SpecGrid:
             return None
         return float(val)
 
+    @property
+    def wave_vacuum(self) -> np.ndarray:
+        """Wavelength array unified to vacuum Angstroms per ``wave_frame``."""
+        from .preprocess.wave import to_vacuum
+        return to_vacuum(
+            self.wave,
+            self.wave_frame,
+            air_threshold_aa=self.wave_air_threshold_aa,
+        )
+
     def __repr__(self):
         return (f"SpecGrid(shape={tuple(self.shape)}, n_wave={self.n_wave}, "
                 f"axes={self.axis_names}, id={self.metadata.get('id')!r})")

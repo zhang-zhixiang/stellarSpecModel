@@ -328,6 +328,12 @@ class PhoenixSource:
         items.sort(key=lambda x: x.task_id)
         return items
 
+    def shared_wave_spec(self, resolution: str) -> tuple[str, str] | None:
+        """Return ``(url, filename)`` for the shared wavelength file if needed."""
+        if resolution in _MEDRES_DIRS:
+            return None
+        return (_WAVE_URL, _WAVE_FILENAME)
+
     def fetch_shared_wave(
         self,
         resolution: str,

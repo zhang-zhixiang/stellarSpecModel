@@ -774,9 +774,8 @@ def export_aria2(
     validate them, run post-processing, and mark them ``done``.
     """
     if save_dir is None:
-        save_path = default_save_dir(meta.name, res_tag)
-    else:
-        save_path = Path(save_dir).expanduser().resolve()
+        raise ValueError("save_dir must be a valid download directory path.")
+    save_path = Path(save_dir).expanduser().resolve()
     db_path = save_path / _DB_FILENAME
     if not db_path.is_file():
         raise FileNotFoundError(f"No download queue found at {db_path}")
@@ -784,11 +783,34 @@ def export_aria2(
     out_path = Path(output).expanduser().resolve() if output else (save_path / "aria2_downloads.txt")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     raw_dir = save_path / "raw"
+    shared_dir = save_path / "shared"
 
     with TaskQueue(db_path) as queue:
+        run_meta = queue.get_meta()
         unfinished = queue.get_unfinished(include_failed=include_failed)
 
     lines: list[str] = []
+
+    # Include missing shared wavelength file (e.g. PHOENIX HiRes, BOSZ 2024 resam)
+    source_name = run_meta.get("source")
+    res_tag = run_meta.get("resolution")
+    if source_name and res_tag:
+        try:
+            src = get_source(source_name)
+        except Exception:  # noqa: BLE001
+            src = None
+        if src is not None and hasattr(src, "shared_wave_spec"):
+            wave_spec_info = src.shared_wave_spec(res_tag)
+            if wave_spec_info is not None:
+                wave_url, wave_fname = wave_spec_info
+                if not (shared_dir / wave_fname).is_file():
+                    lines.append(wave_url)
+                    lines.append(f"  dir={shared_dir.as_posix()}")
+                    lines.append(f"  out={wave_fname}")
+                    if proxy:
+                        lines.append(f"  all-proxy={proxy}")
+                    lines.append("")
+
     for rec in unfinished:
         lines.append(rec.url)
         lines.append(f"  dir={raw_dir.as_posix()}")

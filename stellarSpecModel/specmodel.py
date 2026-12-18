@@ -911,3 +911,8 @@ class SpecModel:
     @property
     def wave_air_threshold_aa(self) -> float | None:
         return self.grid.wave_air_threshold_aa
+
+    @property
+    def wave_vacuum(self) -> np.ndarray:
+        """Wavelength array unified to vacuum Angstroms per ``wave_frame``."""
+        return self.grid.wave_vacuum

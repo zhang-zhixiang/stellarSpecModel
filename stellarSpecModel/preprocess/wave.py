@@ -107,3 +107,81 @@ def wave_spec_from_user(spec: Mapping | WaveSpec | None) -> WaveSpec | None:
     if method in ("r", "R"):
         return WaveSpec(kind="R", value=float(spec["step"]))
     raise SelectionError(f"unsupported resampling method {method!r}")
+
+
+# ---------------------------------------------------------------------------
+# Vacuum <-> Air wavelength conversions (Ciddor 1996 / IAU standard)
+# ---------------------------------------------------------------------------
+def _ciddor_refractive_index(wave_vac_aa: np.ndarray) -> np.ndarray:
+    """Refractive index of standard air ``n(lambda_vac)`` (Ciddor 1996, Appl. Opt. 35, 1566)."""
+    sigma2 = (1.0e4 / wave_vac_aa) ** 2  # wavenumber squared in um^-2
+    return 1.0 + 0.05792105 / (238.0185 - sigma2) + 0.00167917 / (57.362 - sigma2)
+
+
+def vacuum_to_air(
+    wave_vac: np.ndarray,
+    *,
+    threshold_aa: float = 2000.0,
+) -> np.ndarray:
+    """Convert vacuum wavelengths (Angstrom) to standard air wavelengths (Angstrom).
+
+    Uses the Ciddor (1996) / IAU dispersion relation.  Wavelengths strictly
+    below ``threshold_aa`` (default ``2000.0`` Angstrom) are returned unchanged
+    in vacuum, following standard astronomical convention.
+    """
+    wave = np.asarray(wave_vac, dtype=np.float64)
+    out = wave.copy()
+    mask = np.isfinite(wave) & (wave >= float(threshold_aa))
+    if np.any(mask):
+        w = wave[mask]
+        out[mask] = w / _ciddor_refractive_index(w)
+    return out
+
+
+def air_to_vacuum(
+    wave_air: np.ndarray,
+    *,
+    threshold_aa: float = 2000.0,
+) -> np.ndarray:
+    """Convert standard air wavelengths (Angstrom) to vacuum wavelengths (Angstrom).
+
+    Inverts the Ciddor (1996) / IAU relation via fixed-point iteration to
+    machine precision (< 1e-12 A).  Wavelengths strictly below ``threshold_aa``
+    (default ``2000.0`` Angstrom) are returned unchanged.
+    """
+    wave = np.asarray(wave_air, dtype=np.float64)
+    out = wave.copy()
+    mask = np.isfinite(wave) & (wave >= float(threshold_aa))
+    if np.any(mask):
+        w_air = wave[mask]
+        w_vac = w_air * _ciddor_refractive_index(w_air)
+        # 2 fixed-point iterations converge to < 1e-12 Angstrom
+        w_vac = w_air * _ciddor_refractive_index(w_vac)
+        w_vac = w_air * _ciddor_refractive_index(w_vac)
+        out[mask] = w_vac
+    return out
+
+
+def to_vacuum(
+    wave: np.ndarray,
+    wave_frame: str,
+    *,
+    air_threshold_aa: float | None = 2000.0,
+) -> np.ndarray:
+    """Unify wavelengths to vacuum Angstroms according to ``wave_frame``.
+
+    - ``"vacuum"``: returned as a float64 copy unchanged.
+    - ``"air"`` or ``"mixed"``: converts wavelengths ``>= air_threshold_aa``
+      (default ``2000.0`` A) from air to vacuum using :func:`air_to_vacuum`,
+      leaving UV wavelengths ``< air_threshold_aa`` untouched.
+    """
+    frame = str(wave_frame).strip().lower()
+    arr = np.asarray(wave, dtype=np.float64)
+    if frame == "vacuum":
+        return arr.copy()
+    if frame in ("air", "mixed"):
+        thresh = 2000.0 if air_threshold_aa is None else float(air_threshold_aa)
+        return air_to_vacuum(arr, threshold_aa=thresh)
+    raise ValueError(
+        f"Unsupported wave_frame {wave_frame!r}; expected 'vacuum', 'air', or 'mixed'."
+    )
