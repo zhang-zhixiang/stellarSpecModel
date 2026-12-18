@@ -141,6 +141,11 @@ def verify_file_integrity(
             raise IncompleteDownloadError(
                 f"{path.name}: invalid bzip2 magic (starts with {head[:24]!r})"
             )
+    elif fmt == "zip":
+        if not head.startswith(b"PK\x03\x04"):
+            raise IncompleteDownloadError(
+                f"{path.name}: invalid zip magic (starts with {head[:24]!r})"
+            )
     elif fmt == "text":
         stripped = head.lstrip().lower()
         if stripped.startswith((b"<!doctype html", b"<html")):

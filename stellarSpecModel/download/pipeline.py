@@ -574,7 +574,7 @@ def download_grid(
                         rec.url,
                         raw_path,
                         expected_size=rec.expected_size,
-                        expected_format=meta.file_format,
+                        expected_format=item.extra.get("file_format", meta.file_format),
                         on_bytes=None if single_byte_mode else _on_dl_bytes,
                         progress_desc=f"{meta.name} {Path(rec.filename).name}" if single_byte_mode else None,
                     )

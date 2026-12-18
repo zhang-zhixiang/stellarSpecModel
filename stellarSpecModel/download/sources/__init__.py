@@ -36,7 +36,7 @@ class SourceMeta:
     coverage: tuple[float, float] | None = None
     resolutions: Mapping[int, str] = field(default_factory=dict)
     default_resolution: int = 50000
-    file_format: Literal["fits", "gzip", "bz2", "text", "any"] = "any"
+    file_format: Literal["fits", "gzip", "bz2", "zip", "text", "any"] = "any"
     param_info: Mapping[str, str] = field(default_factory=dict)
 
 

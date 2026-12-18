@@ -1,10 +1,26 @@
-"""PHOENIX-ACES-AGSS-COND-2011 (Husser et al. 2013) via GWDG HTTPS mirror."""
+"""PHOENIX-ACES-AGSS-COND-2011 (Husser et al. 2013) via GWDG HTTPS mirror.
+
+Supports three resolution tiers hosted under ``https://ftp.gwdg.de/pub/misc/phoenix/``:
+
+* ``A1`` (``MedResFITS/A1FITS/``): FWHM = 1 A (0.1 A linear sampling, optical
+  3000-10000 A, ~195 MB per ``[Fe/H]`` zip).
+* ``R10000`` (**default**, ``MedResFITS/R10000FITS/``): R = 10,000 (3000-25000 A,
+  ``dln(lambda) = 1e-5`` log sampling, ~585 MB per ``[Fe/H]`` zip).
+* ``HiRes`` (``HiResFITS/``): native R ~ 500,000 (500-55000 A, 6.3 MB per individual
+  FITS spectrum + shared ``WAVE_PHOENIX-ACES-AGSS-COND-2011.fits``).
+
+All three tiers are empirically verified to use **vacuum** wavelengths (H-alpha
+at 6564.61 A, even where MedResFITS FITS headers say ``AWAV``/``AWAV-LOG``) and
+raw flux ``BUNIT='erg/s/cm^2/cm'``, converted ``* 1e-8`` to ``erg/s/cm2/AA``.
+"""
 
 from __future__ import annotations
 
+import io
 import os
 import re
 import urllib.parse
+import zipfile
 from pathlib import Path
 from typing import Iterator, Mapping
 
@@ -13,7 +29,8 @@ import numpy as np
 from ...excepts import DiscoveryError, ParseError
 from . import SourceMeta, TaskItem, params_match, select_resolution_tier
 
-_ROOT = "https://ftp.gwdg.de/pub/misc/phoenix/HiResFITS"
+_MIRROR_ROOT = "https://ftp.gwdg.de/pub/misc/phoenix"
+_ROOT = f"{_MIRROR_ROOT}/HiResFITS"
 _GRID = "PHOENIX-ACES-AGSS-COND-2011"
 _BASE = f"{_ROOT}/{_GRID}"
 _WAVE_URL = f"{_ROOT}/WAVE_PHOENIX-ACES-AGSS-COND-2011.fits"
@@ -21,10 +38,28 @@ _WAVE_FILENAME = "WAVE_PHOENIX-ACES-AGSS-COND-2011.fits"
 _EXPECTED_FLUX_SIZE = 6_287_040
 _EXPECTED_WAVE_SIZE = 12_556_800
 
+_MEDRES_DIRS: dict[str, str] = {
+    "A1": f"{_MIRROR_ROOT}/MedResFITS/A1FITS",
+    "R10000": f"{_MIRROR_ROOT}/MedResFITS/R10000FITS",
+}
+
+_RESOLUTIONS: dict[int, str] = {
+    5000: "A1",
+    10000: "R10000",
+    500000: "HiRes",
+}
+
 _NAME_RE = re.compile(
     r"^(n?lte)(\d{5})-([0-9.]+)-([+-]?[0-9.]+)\.PHOENIX-ACES-AGSS-COND-2011-HiRes\.fits$"
 )
 _HREF_RE = re.compile(r'href="([^"]+HiRes\.fits)"')
+_ZIP_LINE_RE = re.compile(
+    r'href="([^"]+\.zip)"[^>]*>.*?</a>\s+\S+\s+\S+\s+(\d+)'
+)
+_ZIP_NAME_RE = re.compile(
+    r"^PHOENIX-ACES-AGSS-COND-2011_(?:R10000FITS|A1FITS)_"
+    r"Z([+-][0-9.]+)(?:\.Alpha=([+-][0-9.]+))?\.zip$"
+)
 
 _Z_DIRS: dict[float, str] = {
     -4.0: "Z-4.0",
@@ -66,6 +101,25 @@ def _prefer_lte(items: list[TaskItem]) -> list[TaskItem]:
     return list(best.values())
 
 
+def _wcs_wave_from_header(header, n_pix: int) -> np.ndarray:
+    """Reconstruct wavelength array (Angstrom) from a PHOENIX MedResFITS WCS header."""
+    crval = float(header["CRVAL1"])
+    cdelt = float(header["CDELT1"])
+    crpix = float(header.get("CRPIX1", 1.0))
+    ctype = str(header.get("CTYPE1", "")).upper()
+    idx = np.arange(n_pix, dtype=np.float64) - (crpix - 1.0)
+    if "LOG" in ctype:
+        return np.exp(crval + idx * cdelt)
+    return crval + idx * cdelt
+
+
+def _convert_phoenix_flux(flux: np.ndarray, bunit: str) -> np.ndarray:
+    low = bunit.strip().lower()
+    if "/cm" in low and "/a" not in low and "ang" not in low:
+        return flux * _PER_CM_TO_PER_AA
+    return flux
+
+
 class PhoenixSource:
     """PHOENIX-ACES-AGSS-COND-2011 source adapter (Göttingen / GWDG HTTPS)."""
 
@@ -75,25 +129,38 @@ class PhoenixSource:
         homepage="https://phoenix.astro.physik.uni-goettingen.de/",
         citations=("Husser et al. 2013, A&A 553, A6",),
         wave_frame="vacuum",
-        wave_frame_note="Vacuum wavelengths throughout (500-55000 A; H-alpha at 6564.63 A).",
+        wave_frame_note="Vacuum wavelengths throughout (H-alpha at 6564.61 A across A1/R10000/HiRes).",
         flux_quantity="surface_flux_flambda",
         raw_flux_units="erg/s/cm^2/cm (converted x1e-8 to erg/s/cm2/AA)",
         flux_units="erg/s/cm2/AA",
         wavelength_units="Angstrom",
         abundance_scale="[Fe/H]",
         coverage=(500.0, 55000.0),
-        resolutions={500000: "HiRes"},
-        default_resolution=500000,
+        resolutions=_RESOLUTIONS,
+        default_resolution=10000,
         file_format="fits",
         param_info={
             "teff": "2300..12000 K (step 100 K <=7000, 200 K >7000)",
             "logg": "0.0..6.0 dex (step 0.5)",
             "mh": "[-4.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0, +0.5, +1.0] ([Fe/H])",
             "alpha": "-0.2..+1.2 step 0.2 (sub-grid only for -3<=[Fe/H]<=0, 3500-8000 K; default 0.0)",
+            "resolution": (
+                "A1 (FWHM=1 A, 3000-10000 A, ~195 MB/zip); "
+                "R10000 (default, R=10000, 3000-25000 A, ~585 MB/zip); "
+                "HiRes (R~500000, 500-55000 A, 6.3 MB/file)"
+            ),
         },
     )
 
     def select_resolution(self, target: int | str | None) -> str:
+        if isinstance(target, str):
+            low = target.strip().lower()
+            if low in ("a1", "a1fits", "1a"):
+                return "A1"
+            if low in ("r10000", "r10000fits", "medres"):
+                return "R10000"
+            if low in ("hires", "hiresfits"):
+                return "HiRes"
         return select_resolution_tier(
             self.meta.resolutions, self.meta.default_resolution, target
         )
@@ -106,6 +173,82 @@ class PhoenixSource:
         meta_dir: Path,
         *,
         refresh: bool = False,
+    ) -> list[TaskItem]:
+        if resolution in _MEDRES_DIRS:
+            return self._list_medres_zips(filters, resolution, fetcher, meta_dir, refresh=refresh)
+        return self._list_hires_fits(filters, resolution, fetcher, meta_dir, refresh=refresh)
+
+    def _list_medres_zips(
+        self,
+        filters: Mapping[str, tuple[float, float]],
+        resolution: str,
+        fetcher,
+        meta_dir: Path,
+        *,
+        refresh: bool,
+    ) -> list[TaskItem]:
+        mh_lo, mh_hi = filters.get("mh", (-4.0, 1.0))
+        alpha_lo, alpha_hi = filters.get("alpha", (0.0, 0.0))
+
+        base_url = _MEDRES_DIRS[resolution]
+        index_url = f"{base_url}/"
+        cache_file = meta_dir / f"phoenix_{resolution}_index.html"
+        if hasattr(fetcher, "fetch_texts"):
+            html = fetcher.fetch_texts(
+                [(index_url, cache_file, False)],
+                desc=f"PHOENIX ({resolution}) index",
+                refresh=refresh,
+            ).get(cache_file)
+        else:
+            html = _cached_text(index_url, cache_file, fetcher, refresh=refresh, allow_404=False)
+        if not html:
+            raise DiscoveryError(f"PHOENIX {resolution} index not found: {index_url}")
+
+        items: list[TaskItem] = []
+        for raw_href, size_s in _ZIP_LINE_RE.findall(html):
+            decoded = urllib.parse.unquote(raw_href)
+            m = _ZIP_NAME_RE.match(decoded)
+            if m is None:
+                continue
+            mh_val = float(m.group(1))
+            alpha_val = float(m.group(2)) if m.group(2) is not None else 0.0
+            if not (mh_lo - 1e-6 <= mh_val <= mh_hi + 1e-6):
+                continue
+            if not (alpha_lo - 1e-6 <= alpha_val <= alpha_hi + 1e-6):
+                continue
+            rel = f"{resolution}/{decoded}"
+            items.append(
+                TaskItem(
+                    task_id=rel,
+                    url=f"{base_url}/{raw_href}",
+                    filename=rel,
+                    params={"mh": mh_val, "alpha": alpha_val},
+                    resolution=resolution,
+                    expected_size=int(size_s),
+                    extra={
+                        "file_format": "zip",
+                        "multi_spectrum": "true",
+                        "tier": resolution,
+                        "alpha": str(alpha_val),
+                    },
+                )
+            )
+
+        if not items:
+            raise DiscoveryError(
+                f"No PHOENIX {resolution} archives match mh=[{mh_lo}, {mh_hi}], alpha=[{alpha_lo}, {alpha_hi}]."
+            )
+        items.sort(key=lambda x: x.task_id)
+        return items
+
+    def _list_hires_fits(
+        self,
+        filters: Mapping[str, tuple[float, float]],
+        resolution: str,
+        fetcher,
+        meta_dir: Path,
+        *,
+        refresh: bool,
     ) -> list[TaskItem]:
         mh_lo, mh_hi = filters.get("mh", (-4.0, 1.0))
         zdirs = [
@@ -173,7 +316,7 @@ class PhoenixSource:
                         params=params,
                         resolution=resolution,
                         expected_size=_EXPECTED_FLUX_SIZE,
-                        extra={"prefix": prefix, "subgrid": subdir},
+                        extra={"prefix": prefix, "subgrid": subdir, "file_format": "fits"},
                     )
                 )
 
@@ -190,7 +333,10 @@ class PhoenixSource:
         resolution: str,
         fetcher,
         shared_dir: Path,
-    ) -> np.ndarray:
+    ) -> np.ndarray | None:
+        if resolution in _MEDRES_DIRS:
+            # MedResFITS (R10000 / A1) stores exact WCS CRVAL1/CDELT1 in every FITS header
+            return None
         wave_path = shared_dir / _WAVE_FILENAME
         fetcher.download_file(
             _WAVE_URL,
@@ -214,14 +360,18 @@ class PhoenixSource:
         shared_wave: np.ndarray | None,
         filters: Mapping[str, tuple[float, float]] | None = None,
     ) -> Iterator[tuple[dict[str, float], np.ndarray, np.ndarray]]:
+        if item.resolution in _MEDRES_DIRS or str(raw_path).lower().endswith(".zip"):
+            yield from self._iter_medres_zip(raw_path, item, filters=filters)
+            return
+
         if shared_wave is None:
-            raise ParseError("PHOENIX spectra require the shared wavelength array")
+            raise ParseError("PHOENIX HiRes spectra require the shared wavelength array")
         from astropy.io import fits
 
         try:
             with fits.open(raw_path, memmap=False) as hdul:
                 flux = np.asarray(hdul[0].data, dtype=np.float64)
-                bunit = str(hdul[0].header.get("BUNIT", "erg/s/cm^2/cm")).strip().lower()
+                bunit = str(hdul[0].header.get("BUNIT", "erg/s/cm^2/cm"))
         except Exception as exc:  # noqa: BLE001
             raise ParseError(f"Failed to read PHOENIX FITS {raw_path}: {exc}") from exc
 
@@ -230,8 +380,52 @@ class PhoenixSource:
                 f"{raw_path}: flux length {flux.size} != wavelength length {shared_wave.size}"
             )
 
-        # Convert erg/s/cm^2/cm -> erg/s/cm^2/AA (1 cm = 1e8 AA)
-        if "/cm" in bunit and "/a" not in bunit and "ang" not in bunit:
-            flux = flux * _PER_CM_TO_PER_AA
+        yield dict(item.params), shared_wave, _convert_phoenix_flux(flux, bunit)
 
-        yield dict(item.params), shared_wave, flux
+    def _iter_medres_zip(
+        self,
+        zip_path: Path,
+        item: TaskItem,
+        *,
+        filters: Mapping[str, tuple[float, float]] | None,
+    ) -> Iterator[tuple[dict[str, float], np.ndarray, np.ndarray]]:
+        from astropy.io import fits
+
+        filters = filters or {}
+        alpha_val = float(item.extra.get("alpha", item.params.get("alpha", 0.0)))
+
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                # Filter member names first and prefer 'lte' over 'nlte'
+                selected: dict[tuple, tuple[str, str, dict[str, float]]] = {}
+                for member in zf.namelist():
+                    base = member.rsplit("/", 1)[-1]
+                    match = _NAME_RE.match(base)
+                    if match is None:
+                        continue
+                    prefix, teff_s, logg_s, feh_s = match.groups()
+                    params = {
+                        "teff": float(teff_s),
+                        "logg": float(logg_s),
+                        "mh": float(feh_s),
+                        "alpha": alpha_val,
+                    }
+                    if filters and not params_match(params, filters):
+                        continue
+                    key = tuple(round(params[k], 6) for k in ("teff", "logg", "mh", "alpha"))
+                    if key not in selected or (prefix == "lte" and selected[key][1] != "lte"):
+                        selected[key] = (member, prefix, params)
+
+                for key in sorted(selected):
+                    member, _prefix, params = selected[key]
+                    raw_bytes = zf.read(member)
+                    with fits.open(io.BytesIO(raw_bytes), memmap=False) as hdul:
+                        flux = np.asarray(hdul[0].data, dtype=np.float64)
+                        hdr = hdul[0].header
+                        wave = _wcs_wave_from_header(hdr, flux.size)
+                        bunit = str(hdr.get("BUNIT", "erg/s/cm^2/cm"))
+                    yield params, wave, _convert_phoenix_flux(flux, bunit)
+        except ParseError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise ParseError(f"Failed to read PHOENIX MedRes zip {zip_path}: {exc}") from exc

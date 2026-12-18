@@ -86,6 +86,7 @@ def test_live_phoenix_end_to_end(tmp_path):
         logg=(4.5, 4.5),
         mh=(0.0, 0.0),
         alpha=(0.0, 0.0),
+        resolution="HiRes",
         wave_range=(4000, 8000),
         resample={"method": "log", "step": 1e-3},
         keep_raw=False,
@@ -105,6 +106,36 @@ def test_live_phoenix_end_to_end(tmp_path):
     flux = model.get_flux(teff=5800.0)
     # Verified surface flux of a 5800 K star in erg/s/cm2/AA (NOT 1e15 per cm!)
     assert 1e6 < float(np.median(flux)) < 2e7
+
+
+@pytest.mark.network
+def test_live_phoenix_medres_dry_run(tmp_path):
+    """Verify live GWDG discovery for PHOENIX MedResFITS R10000 and A1 zip tiers."""
+    s_r10k = download_grid(
+        "phoenix",
+        tmp_path / "phx_r10k",
+        teff=(5000, 7000),
+        logg=(2.5, 5.0),
+        mh=(-1.0, 0.0),
+        alpha=(0.0, 0.0),
+        resolution=10000,
+        dry_run=True,
+        progress=False,
+    )
+    assert s_r10k.resolution == "R10000"
+    assert s_r10k.total == 3  # Z-1.0, Z-0.5, Z-0.0
+
+    s_a1 = download_grid(
+        "phoenix",
+        tmp_path / "phx_a1",
+        teff=(5000, 7000),
+        mh=(0.0, 0.0),
+        resolution="A1",
+        dry_run=True,
+        progress=False,
+    )
+    assert s_a1.resolution == "A1"
+    assert s_a1.total == 1
 
 
 @pytest.mark.network

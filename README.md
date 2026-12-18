@@ -160,7 +160,7 @@ Supported sources:
 
 | source | endpoint | default resolution | wave frame | notes |
 |---|---|---|---|---|
-| `phoenix` | Göttingen / GWDG HTTPS | `HiRes` (~500,000) | `vacuum` | Shared `WAVE_PHOENIX-*.fits`; converts `erg/s/cm^2/cm` ($\times 10^{-8}$) |
+| `phoenix` | Göttingen / GWDG HTTPS | `R10000` (also `A1`, `HiRes`) | `vacuum` | `R10000`/`A1` MedResFITS zips (3000-25000/10000 Å) & `HiRes` + shared `WAVE_*.fits`; converts `erg/s/cm^2/cm` ($\times 10^{-8}$) |
 | `bosz2024` | MAST HLSP HTTPS | `r50000` ($R=50,000$) | `mixed` ($\lambda<2000\,\text{\AA}$ vac, $\ge 2000\,\text{\AA}$ air) | Official `bulkdl.sh`; supports `[alpha/M]`, `[C/M]`, `vmicro` filtering; $F=4\pi H$ |
 | `bosz2017` | MAST HLSP HTTPS | `insbroad_050000` ($R=50,000$) | `vacuum` | Kurucz ATLAS9 `.asc.bz2`; $F=\pi \cdot \mathrm{col}_1$ |
 | `allende2018` | IAC FTP (`ns/` default, or `nsc/`) | `mns` ($R=50,000$) / `hnsc` ($R=100,000$) | `mixed` ($\lambda<2000\,\text{\AA}$ vac, $\ge 2000\,\text{\AA}$ air) | ATLAS9 + ASSET FERRE `.dat.bz2` streamed line-by-line; $F=4\pi H$ |
