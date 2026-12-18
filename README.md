@@ -143,87 +143,83 @@ wave_SED, combined_SED = binary_model.get_SED()
 binary_model.plot(show=True)
 ```
 
-## Archive downloader (v1.1)
+## Spectral Template Downloader (`stellarSpecModel.download`)
 
-`stellarSpecModel` can now discover, download and assemble public spectral
-grids into the same `SpecGrid` / `SpecModel` structures used by the rest of the
-package.  Interpolation is unchanged: archive grids store `log10(surface flux)`
-on a common wavelength grid and expose `teff`, `logg`, `feh` axes.
+`stellarSpecModel` includes a flat, resumable, SQLite-backed download module
+that pre-filters remote spectral grids by physical parameters, streams
+wavelength cropping & flux-conserving resampling, optionally cleans raw files
+(`keep_raw=False`), and safely merges completed spectra into `SpecGrid` HDF5 v2
+files for `SpecModel.get_flux()`.
 
-Supported archives:
+All downloaded spectra are normalized to **linear surface flux in `erg/s/cm2/AA`**
+and **Angstrom** wavelengths, and every built HDF5 grid explicitly stores
+`flux_units`, `wavelength_units`, `wave_frame`, `wave_air_threshold_aa`, and
+`wave_frame_note` for inspection and defensive validation.
 
-| name | source | notes |
-|---|---|---|
-| `bosz2024` | MAST HLSP | recommended first archive; R=500 file is only ~44 KB |
-| `phoenix` | Göttingen / GWDG | PHOENIX-ACES, 6.3 MB per model; default rebin to dln=1e-4 |
-| `btsettl` | SVO | default flavour `bt-settl-cifist` (446 spectra); files are large |
-| `apogee` | SDSS DR17 | H-band cubes of ~0.65 GB; one cube yields ~1300 spectra |
+Supported sources:
 
-POLLUX is intentionally not automated (its robots policy disallows scripted
-clients and the VO services are offline).
-
-### Command line
-
-```bash
-# what can be downloaded?
-ssm archives
-ssm describe bosz2024          # shows the selectable parameter ranges
-
-# see the selection and the estimated download size, download nothing
-ssm plan bosz2024 --teff 3500:8000 --logg 0:5 --feh -1:0.5 \
-    --resolution R500 --alpha 0 --carbon 0 --vmicro 2
-
-# download + build (asks for confirmation unless --yes)
-ssm build bosz2024 --teff 3500:8000 --logg 0:5 --feh -1:0.5 \
-    --resolution R500 --alpha 0 --carbon 0 --vmicro 2
-
-# registry
-ssm list --kind archive
-ssm info <grid-id>
-```
-
-Running `ssm build bosz2024` with no selection arguments starts an interactive
-prompt that first prints every available parameter range and asks for
-`teff`/`logg`/`metallicity` ranges.  Large downloads always print the number of
-files and the estimated size before starting.
+| source | endpoint | default resolution | wave frame | notes |
+|---|---|---|---|---|
+| `phoenix` | Göttingen / GWDG HTTPS | `HiRes` (~500,000) | `vacuum` | Shared `WAVE_PHOENIX-*.fits`; converts `erg/s/cm^2/cm` ($\times 10^{-8}$) |
+| `bosz2024` | MAST HLSP HTTPS | `r50000` ($R=50,000$) | `mixed` ($\lambda<2000\,\text{\AA}$ vac, $\ge 2000\,\text{\AA}$ air) | Official `bulkdl.sh`; supports `[alpha/M]`, `[C/M]`, `vmicro` filtering; $F=4\pi H$ |
+| `bosz2017` | MAST HLSP HTTPS | `insbroad_050000` ($R=50,000$) | `vacuum` | Kurucz ATLAS9 `.asc.bz2`; $F=\pi \cdot \mathrm{col}_1$ |
+| `allende2018` | IAC FTP (`ns/` default, or `nsc/`) | `mns` ($R=50,000$) / `hnsc` ($R=100,000$) | `mixed` ($\lambda<2000\,\text{\AA}$ vac, $\ge 2000\,\text{\AA}$ air) | ATLAS9 + ASSET FERRE `.dat.bz2` streamed line-by-line; $F=4\pi H$ |
 
 ### Python
 
 ```python
-from stellarSpecModel import SpecGrid, SpecModel
+from stellarSpecModel.download import download_grid, export_aria2, build_grid
+from stellarSpecModel import SpecModel
 
-grid = SpecGrid.from_archive(
-    "bosz2024",
-    teff=(3500, 8000),
-    logg=(0.0, 5.0),
-    metallicity=(-1.0, 0.5),   # alias of feh
-    resolution="R500",
-    alpha=0.0, carbon=0.0, microturbulence=2.0,
+summary = download_grid(
+    source="phoenix",                 # or "bosz2024", "bosz2017", "allende2018"
+    save_dir="./grids/phoenix",
+    teff=(5000, 7000),
+    logg=(2.5, 5.0),
+    mh=(-2.0, 0.5),
+    alpha=(0.0, 0.0),
+    resolution=50000,                 # auto-selects closest tier >= target R
+    wave_range=(3800, 9000),
+    resample={"method": "log", "step": 1e-4},
+    workers=6,
+    keep_raw=False,                   # delete raw FITS after processed .npy is saved & committed
+    build_hdf5=True,                  # single-threaded safe HDF5 v2 merge
 )
 
-model = SpecModel.from_archive(   # same thing, wrapped in a SpecModel
-    "bosz2024", teff=(3500, 8000), logg=(0.0, 5.0), metallicity=(-1.0, 0.5),
-)
-flux = model.get_flux(teff=5700, logg=4.5, feh=0.0)   # erg/s/cm2/AA
+# Weak-network fallback: export unfinished tasks for aria2c -i
+export_aria2("./grids/phoenix", "./grids/phoenix/todo.aria2")
+
+# Load directly into SpecModel
+model = SpecModel.load(summary.hdf5_path)
+print(model.flux_units, model.wavelength_units, model.wave_frame, model.wave_air_threshold_aa)
+flux = model.get_flux(teff=5777, logg=4.44, feh=0.0)
 ```
 
-Downloads are cached under `~/.stellarSpecModel/archive/<archive>/<release>/`
-and built grids under `~/.stellarSpecModel/grid_data/`.  Both can be moved with
-`stellarSpecModel_archive_PATH` / `stellarSpecModel_grid_PATH`.  Grids are
-registered in the model registry and can be loaded later with
-`SpecModel.get(<grid-id>)`.
+### Command line (`ssm`)
 
-Notes:
+```bash
+# Inspect available sources, resolutions, units and wavelength frames
+ssm sources
+ssm describe bosz2024
 
-- Data are downloaded at run time only; this package does not redistribute
-  them.  Please cite the archive papers shown by `ssm citations <archive>`.
-- Archive grids use the archive-native wavelength **range**.  PHOENIX and
-  BT-Settl are down-sampled by default (the native sampling is ~1.5M points);
-  pass `resample={"method": "log", "step": ...}` to change this.
-- Missing parameter combinations (archive holes) are stored as `NaN` and
-  reported by `get_flux`; pass `allow_partial=False` to fail instead.
-- Secondary parameters (`alpha`, `carbon`, `nitrogen`, `vmicro`) are fixed per
-  grid in v1.1; multi-value grid families are planned for v2.
+# Dry-run pre-filtering without downloading
+ssm download bosz2024 ./grids/bosz --teff 5000:7000 --logg 2.5:5.0 \
+    --mh -2.0:0.5 --alpha 0:0 --cm 0:0 --vmicro 2:2 --resolution 50000 --dry-run
+
+# Resumable download + streaming crop/resample + raw cleanup + HDF5 build
+ssm download phoenix ./grids/phoenix --teff 5000:7000 --logg 2.5:5.0 \
+    --mh -2.0:0.5 --alpha 0:0 --wave-range 3800:9000 --resample log:1e-4 \
+    --workers 6 --no-keep-raw --build-h5 ./grids/phoenix.h5
+
+# Inspect SQLite queue status, export aria2c manifest, or merge HDF5 separately
+ssm status ./grids/phoenix
+ssm export-aria2 ./grids/phoenix -o todo.aria2
+ssm build ./grids/phoenix -o ./grids/phoenix.h5 --register
+
+# Model registry commands
+ssm list
+ssm info <model_id>
+```
 
 ## Requirements
 
