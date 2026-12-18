@@ -128,6 +128,7 @@ ssm register /data/share/grids/
 ssm list
 ssm list --kind archive
 ssm info phoenix_R10000
+ssm info phoenix_R10000 --full-axes   # 打印每个参数轴的完整节点列表
 ssm info phoenix_R10000 --json
 ```
 

@@ -348,17 +348,62 @@ def cmd_register(args) -> int:
     return 0
 
 
+def _format_axis_values(vals, *, full: bool = False, max_items: int = 16) -> str:
+    arr = [float(v) for v in vals]
+    fmt = lambda x: f"{x:g}"
+    if full or len(arr) <= max_items:
+        return "[" + ", ".join(fmt(x) for x in arr) + "]"
+    head = ", ".join(fmt(x) for x in arr[:4])
+    tail = ", ".join(fmt(x) for x in arr[-3:])
+    return f"[{head}, ..., {tail}]"
+
+
 def cmd_info(args) -> int:
     from .specmodel import SpecModel
     with SpecModel.get(args.model_id, lazy=True) as model:
-        meta = model.metadata
+        grid = model.grid
+        meta = dict(model.metadata)
+        axis_names = list(grid.axis_names)
+        axes_dict = {name: [float(v) for v in grid.axes[name]] for name in axis_names}
+        axes_range = {
+            name: [vals[0], vals[-1]] for name, vals in axes_dict.items() if vals
+        }
+        wave_range = (
+            [float(grid.wave[0]), float(grid.wave[-1])] if grid.n_wave > 0 else []
+        )
+
         if args.json:
-            print(json.dumps(meta, indent=2, default=str))
-        else:
-            for key in sorted(meta):
-                print(f"{key:<22}: {meta[key]}")
-            print(f"{'shape':<22}: {tuple(model.grid.shape)}")
-            print(f"{'n_wave':<22}: {model.grid.n_wave}")
+            payload = dict(meta)
+            payload["axis_names"] = axis_names
+            payload["shape"] = [int(d) for d in grid.shape]
+            payload["n_wave"] = int(grid.n_wave)
+            payload["wave_range"] = wave_range
+            payload["axes_range"] = axes_range
+            payload["axes"] = axes_dict
+            print(json.dumps(payload, indent=2, default=str))
+            return 0
+
+        for key in sorted(meta):
+            if key in ("axes_range", "wave_range"):
+                continue
+            print(f"{key:<22}: {meta[key]}")
+
+        print(f"{'axis_names':<22}: {tuple(axis_names)}")
+        print(f"{'shape':<22}: {tuple(grid.shape)}")
+        print(f"{'n_wave':<22}: {grid.n_wave}")
+        if wave_range:
+            print(
+                f"{'wave_range':<22}: [{wave_range[0]:g}, {wave_range[1]:g}] "
+                f"{model.wavelength_units} ({model.wave_frame}, {meta.get('wave_sampling', 'unknown')})"
+            )
+
+        print("\nAxes:")
+        full_axes = bool(getattr(args, "full_axes", False))
+        for name in axis_names:
+            vals = axes_dict[name]
+            rng = f"[{vals[0]:g} .. {vals[-1]:g}]" if vals else "[]"
+            preview = _format_axis_values(vals, full=full_axes)
+            print(f"  {name:<10} ({len(vals):>3d} pts)  {rng:<18}  {preview}")
     return 0
 
 
@@ -698,8 +743,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_register)
 
-    p = sub.add_parser("info", help="show metadata of a registered grid")
+    p = sub.add_parser("info", help="show metadata, axes and parameter values of a registered grid")
     p.add_argument("model_id")
+    p.add_argument("--full-axes", action="store_true", help="print every grid value for all axes")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_info)
 

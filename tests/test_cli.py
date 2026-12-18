@@ -112,3 +112,29 @@ def test_completion_bash_and_zsh_valid_syntax(capsys):
         if exe:
             res = subprocess.run([exe, "-n"], input=script, text=True, capture_output=True)
             assert res.returncode == 0, f"{shell} -n failed: {res.stderr}"
+
+
+def test_info_shows_axis_names_ranges_and_values(
+    tiny_grid, isolated_registry, isolated_paths, capsys
+):
+    h5_path = isolated_paths / "grids" / "tiny.h5"
+    tiny_grid.to_hdf5(h5_path)
+    isolated_registry.register_h5(h5_path, model_id="tiny_test")
+
+    assert main(["info", "tiny_test"]) == 0
+    out = capsys.readouterr().out
+    assert "axis_names" in out
+    assert "('teff', 'logg', 'feh')" in out
+    assert "wave_range" in out
+    assert "Axes:" in out
+    assert "teff" in out and "[3000, 4000, 5000]" in out
+    assert "logg" in out and "[2, 4]" in out
+    assert "feh" in out and "[-1, 0]" in out
+
+    assert main(["info", "tiny_test", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["axis_names"] == ["teff", "logg", "feh"]
+    assert payload["shape"] == [3, 2, 2]
+    assert payload["axes"]["teff"] == [3000.0, 4000.0, 5000.0]
+    assert payload["axes_range"]["feh"] == [-1.0, 0.0]
+    assert payload["wave_range"] == [3000.0, 10000.0]
