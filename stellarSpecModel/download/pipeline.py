@@ -1,0 +1,1014 @@
+"""End-to-end streaming download pipeline, safe HDF5 assembly & aria2c export."""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import json
+import logging
+import os
+import signal
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Literal, Mapping, Sequence
+
+import h5py
+import numpy as np
+
+from ..excepts import GridBuildError, SelectionError
+from ..grid import _encode_attr
+from ..preprocess.resample import resample_spectrum
+from ..preprocess.wave import WaveSpec, crop_wave, wave_spec_from_user
+from .fetcher import (
+    DownloadInterrupted,
+    HttpFetcher,
+    TransferTracker,
+    _emit_status,
+    format_bytes,
+    format_rate,
+)
+from .sources import GridSource, SourceMeta, TaskItem, get_source
+from .state import TaskQueue, TaskRecord
+
+logger = logging.getLogger(__name__)
+
+_LOG_EPS = float(np.finfo(np.float64).tiny)
+_DB_FILENAME = "download_state.sqlite3"
+
+
+@dataclass(frozen=True)
+class PostProcessConfig:
+    """Configuration for streaming single-spectrum cropping and resampling."""
+
+    wave_range: tuple[float, float] | None = None
+    resample: Mapping[str, Any] | WaveSpec | None = None
+    zero_policy: Literal["floor", "nan"] = "floor"
+    dtype: str = "float32"
+
+
+@dataclass
+class DownloadSummary:
+    """Result summary returned by :func:`download_grid`."""
+
+    source: str
+    resolution: str
+    save_dir: Path
+    total: int
+    done: int
+    failed: int
+    pending: int
+    skipped: int
+    interrupted: bool = False
+    hdf5_path: Path | None = None
+
+
+def _normalize_range(value: tuple[float, float] | float | int | None, name: str) -> tuple[float, float] | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float, np.number)):
+        v = float(value)
+        return (v, v)
+    try:
+        lo, hi = value
+    except (TypeError, ValueError) as exc:
+        raise SelectionError(f"{name} must be a number or (min, max) tuple, got {value!r}") from exc
+    lo, hi = float(lo), float(hi)
+    return (lo, hi) if lo <= hi else (hi, lo)
+
+
+def _normalize_filters(
+    *,
+    teff=None,
+    logg=None,
+    mh=None,
+    feh=None,
+    alpha=None,
+    cm=None,
+    vmicro=None,
+) -> dict[str, tuple[float, float]]:
+    if mh is not None and feh is not None:
+        raise SelectionError("Pass only one of 'mh' or 'feh'")
+    metal = mh if mh is not None else feh
+    raw = {
+        "teff": teff,
+        "logg": logg,
+        "mh": metal,
+        "alpha": alpha,
+        "cm": cm,
+        "vmicro": vmicro,
+    }
+    filters: dict[str, tuple[float, float]] = {}
+    for key, val in raw.items():
+        pair = _normalize_range(val, key)
+        if pair is not None:
+            filters[key] = pair
+    return filters
+
+
+def _detect_sampling(wave: np.ndarray) -> str:
+    if wave.size < 3:
+        return "custom"
+    dlog = np.diff(np.log(wave))
+    if np.allclose(dlog, dlog[0], rtol=1e-4):
+        return "log"
+    dwave = np.diff(wave)
+    if np.allclose(dwave, dwave[0], rtol=1e-5):
+        return "linear"
+    return "custom"
+
+
+def _to_log10_flux(
+    flux: np.ndarray,
+    *,
+    zero_policy: str = "floor",
+    dtype: str = "float32",
+) -> np.ndarray:
+    flux = np.asarray(flux, dtype=np.float64)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        if zero_policy == "floor":
+            positive = flux[np.isfinite(flux) & (flux > 0)]
+            floor = float(np.median(positive)) * 1e-30 if positive.size else _LOG_EPS
+            bad = ~np.isfinite(flux) | (flux <= 0)
+            safe = np.where(bad, floor, flux)
+            log_flux = np.log10(safe)
+        elif zero_policy == "nan":
+            safe = np.where(np.isfinite(flux) & (flux > 0), flux, np.nan)
+            log_flux = np.log10(safe)
+        else:
+            raise ValueError("zero_policy must be 'floor' or 'nan'")
+    return np.asarray(log_flux, dtype=np.dtype(dtype))
+
+
+def _atomic_save_npy(path: Path, array: np.ndarray) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "wb") as fh:
+            np.save(fh, array)
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _processed_filename(task_id: str, params: Mapping[str, float]) -> str:
+    payload = json.dumps(
+        {"task_id": task_id, "params": {k: round(float(v), 6) for k, v in sorted(params.items())}},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha1(payload.encode("utf-8")).hexdigest()[:20]
+    return f"{digest}.npy"
+
+
+def _compute_target_wave(
+    *,
+    wave_spec: WaveSpec | None,
+    wave_range: tuple[float, float] | None,
+    native_wave: np.ndarray | None,
+    fallback_range: tuple[float, float] | None = None,
+) -> np.ndarray | None:
+    """Compute a deterministic common wavelength grid if enough info is available upfront."""
+    if wave_spec is None or wave_spec.kind == "native":
+        if native_wave is None:
+            return None
+        return crop_wave(native_wave, wave_range)
+
+    if wave_spec.kind == "array":
+        arr = np.asarray(wave_spec.value, dtype=np.float64)
+        return crop_wave(arr, wave_range)
+
+    bounds = wave_range or wave_spec.range
+    if bounds is None and native_wave is not None:
+        bounds = (float(native_wave[0]), float(native_wave[-1]))
+    if bounds is None:
+        bounds = fallback_range
+    if bounds is None:
+        return None
+
+    if native_wave is not None:
+        lo = max(float(bounds[0]), float(native_wave[0]))
+        hi = min(float(bounds[1]), float(native_wave[-1]))
+        if hi <= lo:
+            raise SelectionError(
+                f"Requested wave_range {bounds} does not overlap source coverage "
+                f"[{native_wave[0]:g}, {native_wave[-1]:g}]"
+            )
+        bounds = (lo, hi)
+
+    return wave_spec.build(native=native_wave, default_range=bounds)
+
+
+def _record_to_item(rec: TaskRecord) -> TaskItem:
+    return TaskItem(
+        task_id=rec.task_id,
+        url=rec.url,
+        filename=rec.filename,
+        params=dict(rec.params),
+        resolution=rec.resolution,
+        expected_size=rec.expected_size,
+        extra=dict(rec.extra),
+    )
+
+
+def _apply_single_postprocess(
+    wave: np.ndarray,
+    flux: np.ndarray,
+    params: Mapping[str, float],
+    meta: SourceMeta,
+    *,
+    pp_config: PostProcessConfig | None,
+    pp_callable: Callable | None,
+    target_wave_box: dict[str, Any],
+    target_wave_lock: threading.Lock,
+    processed_dir: Path,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Crop/resample one linear spectrum and return ``(target_wave, log10_flux)``."""
+    wave = np.asarray(wave, dtype=np.float64)
+    flux = np.asarray(flux, dtype=np.float64)
+
+    if pp_callable is not None:
+        res = pp_callable(wave, flux, dict(params), meta)
+        wave, flux = np.asarray(res[0], dtype=np.float64), np.asarray(res[1], dtype=np.float64)
+        with target_wave_lock:
+            if target_wave_box["wave"] is None:
+                target_wave_box["wave"] = wave
+                _atomic_save_npy(processed_dir / "target_wave.npy", wave)
+            target_wave = target_wave_box["wave"]
+        flux = resample_spectrum(wave, flux, target_wave)
+        return target_wave, _to_log10_flux(flux, zero_policy="floor", dtype="float32")
+
+    assert pp_config is not None
+    wave_spec = wave_spec_from_user(pp_config.resample)
+    if pp_config.wave_range is not None:
+        wlo, whi = pp_config.wave_range
+        mask = (wave >= wlo) & (wave <= whi)
+        if not np.any(mask):
+            raise SelectionError(
+                f"Spectrum {params} has no overlap with wave_range={pp_config.wave_range}"
+            )
+        wave, flux = wave[mask], flux[mask]
+
+    with target_wave_lock:
+        if target_wave_box["wave"] is None:
+            tw = _compute_target_wave(
+                wave_spec=wave_spec,
+                wave_range=pp_config.wave_range,
+                native_wave=wave,
+                fallback_range=(float(wave[0]), float(wave[-1])),
+            )
+            if tw is None:
+                tw = wave
+            target_wave_box["wave"] = tw
+            _atomic_save_npy(processed_dir / "target_wave.npy", tw)
+        target_wave = target_wave_box["wave"]
+
+    resampled = resample_spectrum(wave, flux, target_wave)
+    log_flux = _to_log10_flux(
+        resampled,
+        zero_policy=pp_config.zero_policy,
+        dtype=pp_config.dtype,
+    )
+    return target_wave, log_flux
+
+
+def download_grid(
+    source: str | GridSource,
+    save_dir: str | Path,
+    *,
+    teff: tuple[float, float] | float | None = None,
+    logg: tuple[float, float] | float | None = None,
+    mh: tuple[float, float] | float | None = None,
+    feh: tuple[float, float] | float | None = None,
+    alpha: tuple[float, float] | float | None = None,
+    cm: tuple[float, float] | float | None = None,
+    vmicro: tuple[float, float] | float | None = None,
+    resolution: int | str | None = None,
+    grid_family: str | None = None,
+    wave_range: tuple[float, float] | None = None,
+    resample: Mapping[str, Any] | WaveSpec | None = None,
+    post_process: PostProcessConfig | Callable | None = None,
+    keep_raw: bool = True,
+    build_hdf5: str | Path | bool = False,
+    register: bool = False,
+    workers: int = 6,
+    proxy: str | Mapping[str, str] | None = None,
+    retries: int = 5,
+    max_task_retries: int | None = None,
+    refresh_index: bool = False,
+    allow_full: bool = False,
+    dry_run: bool = False,
+    progress: bool = True,
+) -> DownloadSummary:
+    """Download a pre-filtered stellar spectral grid with resume, streaming processing & HDF5 merge.
+
+    Parameters
+    ----------
+    source : str or GridSource
+        Source name (``"phoenix"``, ``"bosz2024"``, ``"bosz2017"``, ``"allende2018"``)
+        or a custom object implementing ``GridSource``.
+    save_dir : str or Path
+        Working directory holding ``download_state.sqlite3``, ``raw/``, ``processed/``,
+        ``shared/``, and ``meta/``.
+    teff, logg, mh, feh, alpha, cm, vmicro : (min, max) or float, optional
+        Parameter bounds for pre-filtering before any spectral file is downloaded.
+        ``feh`` is accepted as an alias for ``mh``.
+    resolution : int or str, optional
+        Target resolving power (e.g. ``50000`` -> automatically selects the closest
+        available source tier with ``R >= 50000``) or an explicit tier string.
+    wave_range : (min, max), optional
+        Wavelength crop range in Angstrom applied during streaming post-processing.
+    resample : dict or WaveSpec, optional
+        Wavelength resampling specification (e.g. ``{"method": "log", "step": 1e-4}``
+        or ``{"R": 50000}``), directly using ``stellarSpecModel.preprocess``.
+    post_process : PostProcessConfig or callable, optional
+        Either a :class:`PostProcessConfig` or a custom callback
+        ``fn(wave, flux, params, source_meta) -> (new_wave, new_linear_flux)``.
+    keep_raw : bool, default True
+        When ``False``, delete each raw spectral file immediately *after* its
+        lightweight processed ``.npy`` file is atomically written and SQLite marks
+        the task ``done``.
+    build_hdf5 : bool or str or Path, default False
+        If truthy, run single-threaded safe HDF5 assembly after downloads complete.
+    workers : int, default 6
+        Number of concurrent download/processing worker threads (recommended 4-6).
+    proxy : str or dict, optional
+        Optional HTTP/HTTPS proxy URL (environment ``HTTP_PROXY`` / ``HTTPS_PROXY``
+        are always honored automatically).
+    """
+    if isinstance(source, str):
+        src = get_source(source)
+        if grid_family is not None:
+            if src.meta.name == "allende2018":
+                from .sources.allende2018 import Allende2018Source
+                src = Allende2018Source(grid_family=grid_family)  # type: ignore[arg-type]
+            else:
+                raise SelectionError(
+                    f"grid_family={grid_family!r} is only supported for 'allende2018', not {src.meta.name!r}"
+                )
+    else:
+        src = source
+    meta = src.meta
+
+    filters = _normalize_filters(
+        teff=teff, logg=logg, mh=mh, feh=feh, alpha=alpha, cm=cm, vmicro=vmicro
+    )
+    if not any(k in filters for k in ("teff", "logg", "mh")) and not allow_full:
+        raise SelectionError(
+            "Refusing to download an entire spectral library without parameter filters. "
+            "Specify at least one of teff=, logg=, mh= (or pass allow_full=True)."
+        )
+
+    res_tag = src.select_resolution(resolution)
+
+    # Resolve post-processing configuration
+    pp_callable: Callable | None = None
+    pp_config: PostProcessConfig | None = None
+    if callable(post_process):
+        pp_callable = post_process
+    elif isinstance(post_process, PostProcessConfig):
+        pp_config = post_process
+    elif post_process is not None:
+        raise TypeError("post_process must be a PostProcessConfig, a callable, or None")
+
+    if wave_range is not None or resample is not None:
+        if pp_callable is not None:
+            raise SelectionError(
+                "Pass either a custom post_process callable or wave_range/resample, not both"
+            )
+        norm_wr = _normalize_range(wave_range, "wave_range") if wave_range is not None else None
+        pp_config = PostProcessConfig(
+            wave_range=norm_wr if norm_wr is not None else (pp_config.wave_range if pp_config else None),
+            resample=resample if resample is not None else (pp_config.resample if pp_config else None),
+            zero_policy=pp_config.zero_policy if pp_config else "floor",
+            dtype=pp_config.dtype if pp_config else "float32",
+        )
+
+    # Streaming processing is enabled if user configured post-processing OR wants keep_raw=False
+    streaming_process = (pp_callable is not None) or (pp_config is not None) or (not keep_raw)
+    if streaming_process and pp_callable is None and pp_config is None:
+        pp_config = PostProcessConfig()
+
+    save_path = Path(save_dir).expanduser().resolve()
+    meta_dir = save_path / "meta"
+    shared_dir = save_path / "shared"
+    raw_dir = save_path / "raw"
+    processed_dir = save_path / "processed"
+    for d in (save_path, meta_dir, shared_dir, raw_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    if streaming_process:
+        processed_dir.mkdir(parents=True, exist_ok=True)
+
+    stop_event = threading.Event()
+    interrupted = False
+
+    # Install graceful Ctrl+C handler on main thread
+    prev_sigint = None
+    on_main_thread = threading.current_thread() is threading.main_thread()
+    if on_main_thread:
+        def _handle_sigint(signum, frame):
+            if stop_event.is_set():
+                raise KeyboardInterrupt
+            logger.warning("Interrupt received; finishing active SQLite commits and stopping cleanly...")
+            stop_event.set()
+
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, _handle_sigint)
+
+    try:
+        with HttpFetcher(
+            proxy=proxy,
+            retries=retries,
+            pool_maxsize=max(4, workers + 2),
+            workers=workers,
+            show_progress=progress,
+            stop_event=stop_event,
+        ) as fetcher, TaskQueue(save_path / _DB_FILENAME) as queue:
+            queue.reset_interrupted()
+
+            t_disc = time.monotonic()
+            items = src.list_items(
+                filters, res_tag, fetcher, meta_dir, refresh=refresh_index
+            )
+            queue.upsert_tasks(items, meta.name)
+            queue.set_meta({
+                "source": meta.name,
+                "display_name": meta.display_name,
+                "homepage": meta.homepage,
+                "citations": list(meta.citations),
+                "resolution": res_tag,
+                "grid_family": getattr(src, "grid_family", None),
+                "wave_frame": meta.wave_frame,
+                "wave_air_threshold_aa": meta.wave_air_threshold_aa,
+                "wave_frame_note": meta.wave_frame_note,
+                "flux_quantity": meta.flux_quantity,
+                "raw_flux_units": meta.raw_flux_units,
+                "flux_units": meta.flux_units,
+                "wavelength_units": meta.wavelength_units,
+                "abundance_scale": meta.abundance_scale,
+                "filters": {k: list(v) for k, v in filters.items()},
+                "keep_raw": bool(keep_raw),
+            })
+
+            item_ids = [it.task_id for it in items]
+            runnable = queue.get_runnable(task_ids=item_ids, max_retries=max_task_retries)
+            skipped = len(item_ids) - len(runnable)
+
+            if progress:
+                est_bytes = sum(it.expected_size for it in items if it.expected_size)
+                size_note = f", est. {format_bytes(est_bytes)}" if est_bytes else ""
+                _emit_status(
+                    f"[queue] {meta.name} ({res_tag}): matched {len(item_ids)} file(s) "
+                    f"({skipped} already done, {len(runnable)} to fetch{size_note}) "
+                    f"in {time.monotonic() - t_disc:.1f}s"
+                )
+
+            if dry_run:
+                counts = queue.summary()
+                return DownloadSummary(
+                    source=meta.name,
+                    resolution=res_tag,
+                    save_dir=save_path,
+                    total=len(item_ids),
+                    done=counts["done"],
+                    failed=counts["failed"],
+                    pending=counts["pending"],
+                    skipped=skipped,
+                )
+
+            # Fetch shared wavelength grid once (if the source uses one)
+            shared_wave: np.ndarray | None = None
+            if runnable or streaming_process:
+                shared_wave = src.fetch_shared_wave(res_tag, fetcher, shared_dir)
+
+            # Pre-compute target_wave if deterministic, or reuse an existing one from a resumed run
+            target_wave_lock = threading.Lock()
+            target_wave_box: dict[str, Any] = {"wave": None}
+            tw_file = processed_dir / "target_wave.npy"
+            if streaming_process:
+                if tw_file.is_file():
+                    target_wave_box["wave"] = np.load(tw_file)
+                elif pp_config is not None:
+                    tw = _compute_target_wave(
+                        wave_spec=wave_spec_from_user(pp_config.resample),
+                        wave_range=pp_config.wave_range,
+                        native_wave=shared_wave,
+                        fallback_range=meta.coverage if pp_config.resample is not None else None,
+                    )
+                    if tw is not None:
+                        target_wave_box["wave"] = tw
+                        _atomic_save_npy(tw_file, tw)
+
+            tracker = TransferTracker()
+            single_byte_mode = (
+                progress
+                and len(runnable) == 1
+                and (runnable[0].expected_size is None or runnable[0].expected_size >= 5 * 1024 * 1024)
+            )
+            bar = None
+            bar_lock = threading.Lock()
+            ok_count = 0
+            fail_count = 0
+            last_postfix = 0.0
+            last_fallback_log = time.monotonic()
+
+            if progress and runnable and not single_byte_mode:
+                try:
+                    from tqdm.auto import tqdm
+                    bar = tqdm(
+                        total=len(runnable),
+                        desc=f"{meta.name} ({res_tag})",
+                        unit="file",
+                        file=sys.stderr,
+                        dynamic_ncols=True,
+                    )
+                except ImportError:
+                    bar = None
+
+            def _on_dl_bytes(n: int) -> None:
+                nonlocal last_postfix, last_fallback_log
+                tracker.add_bytes(n)
+                if not progress or single_byte_mode:
+                    return
+                now = time.monotonic()
+                with bar_lock:
+                    if bar is not None:
+                        if now - last_postfix >= 0.3:
+                            last_postfix = now
+                            bar.set_postfix_str(
+                                f"{format_bytes(tracker.total_bytes)}, "
+                                f"{format_rate(tracker.current_rate())}, "
+                                f"fail={fail_count}"
+                            )
+                    elif now - last_fallback_log >= 3.0:
+                        last_fallback_log = now
+                        _emit_status(
+                            f"  [download] {ok_count + fail_count}/{len(runnable)} files | "
+                            f"{format_bytes(tracker.total_bytes)} | "
+                            f"{format_rate(tracker.current_rate())} | "
+                            f"elapsed={tracker.elapsed:.1f}s | fail={fail_count}"
+                        )
+
+            def _process_one(rec: TaskRecord) -> str:
+                if stop_event.is_set():
+                    return "interrupted"
+                queue.mark_downloading(rec.task_id)
+                raw_path = raw_dir / rec.filename
+                item = _record_to_item(rec)
+                try:
+                    fetcher.download_file(
+                        rec.url,
+                        raw_path,
+                        expected_size=rec.expected_size,
+                        expected_format=meta.file_format,
+                        on_bytes=None if single_byte_mode else _on_dl_bytes,
+                        progress_desc=f"{meta.name} {Path(rec.filename).name}" if single_byte_mode else None,
+                    )
+                    if streaming_process:
+                        entries: list[dict[str, Any]] = []
+                        for spec_params, wave, flux in src.iter_spectra(
+                            raw_path, item, shared_wave, filters=filters
+                        ):
+                            if stop_event.is_set():
+                                raise DownloadInterrupted("download interrupted by user")
+                            _tw, log_flux = _apply_single_postprocess(
+                                wave,
+                                flux,
+                                spec_params,
+                                meta,
+                                pp_config=pp_config,
+                                pp_callable=pp_callable,
+                                target_wave_box=target_wave_box,
+                                target_wave_lock=target_wave_lock,
+                                processed_dir=processed_dir,
+                            )
+                            rel_proc = f"processed/{_processed_filename(rec.task_id, spec_params)}"
+                            _atomic_save_npy(save_path / rel_proc, log_flux)
+                            entries.append({"params": spec_params, "path": rel_proc})
+
+                        raw_rel = None if not keep_raw else f"raw/{rec.filename}"
+                        queue.mark_done(
+                            rec.task_id,
+                            raw_path=raw_rel,
+                            processed_entries=entries,
+                        )
+                        if not keep_raw:
+                            raw_path.unlink(missing_ok=True)
+                    else:
+                        queue.mark_done(rec.task_id, raw_path=f"raw/{rec.filename}")
+                    return "done"
+                except DownloadInterrupted:
+                    queue.mark_pending(rec.task_id)
+                    return "interrupted"
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Task failed [%s]: %s", rec.task_id, exc)
+                    if progress:
+                        _emit_status(f"  [failed] {rec.task_id}: {exc}")
+                    queue.mark_failed(rec.task_id, str(exc))
+                    return "failed"
+
+            n_workers = max(1, min(int(workers), len(runnable))) if runnable else 1
+            try:
+                if runnable:
+                    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                        futures = [pool.submit(_process_one, rec) for rec in runnable]
+                        for fut in as_completed(futures):
+                            outcome = fut.result()
+                            with bar_lock:
+                                if outcome == "interrupted":
+                                    interrupted = True
+                                elif outcome == "done":
+                                    ok_count += 1
+                                elif outcome == "failed":
+                                    fail_count += 1
+                                if bar is not None:
+                                    bar.update(1)
+                                    bar.set_postfix_str(
+                                        f"{format_bytes(tracker.total_bytes)}, "
+                                        f"{format_rate(tracker.current_rate())}, "
+                                        f"fail={fail_count}"
+                                    )
+            finally:
+                if bar is not None:
+                    bar.close()
+
+            if progress and runnable and not single_byte_mode:
+                _emit_status(
+                    f"[download] finished {ok_count}/{len(runnable)} ok, {fail_count} failed "
+                    f"({format_bytes(tracker.total_bytes)} in {tracker.elapsed:.1f}s, "
+                    f"avg {format_rate(tracker.avg_rate())})"
+                )
+
+            counts = queue.summary()
+
+        hdf5_out: Path | None = None
+        if build_hdf5 and not interrupted and counts["done"] > 0:
+            if isinstance(build_hdf5, (str, Path)):
+                h5_target = Path(build_hdf5)
+            else:
+                h5_target = save_path / f"{meta.name}_{res_tag}.h5"
+            hdf5_out = build_grid(
+                save_path,
+                h5_target,
+                register=register,
+                overwrite=True,
+                wave_range=pp_config.wave_range if pp_config else None,
+                resample=pp_config.resample if pp_config else None,
+            )
+
+        return DownloadSummary(
+            source=meta.name,
+            resolution=res_tag,
+            save_dir=save_path,
+            total=counts["total"],
+            done=counts["done"],
+            failed=counts["failed"],
+            pending=counts["pending"],
+            skipped=skipped,
+            interrupted=interrupted or stop_event.is_set(),
+            hdf5_path=hdf5_out,
+        )
+    finally:
+        if on_main_thread and prev_sigint is not None:
+            signal.signal(signal.SIGINT, prev_sigint)
+
+
+# ---------------------------------------------------------------------------
+# Weak-network fallback: export aria2c -i input file
+# ---------------------------------------------------------------------------
+def export_aria2(
+    save_dir: str | Path,
+    output: str | Path | None = None,
+    *,
+    include_failed: bool = True,
+    proxy: str | None = None,
+) -> Path:
+    """Export unfinished tasks from SQLite into an ``aria2c -i`` download manifest.
+
+    After running ``aria2c -i <manifest> -c -j 4``, re-running ``download_grid(...)``
+    against the same ``save_dir`` will automatically pick up the downloaded files,
+    validate them, run post-processing, and mark them ``done``.
+    """
+    save_path = Path(save_dir).expanduser().resolve()
+    db_path = save_path / _DB_FILENAME
+    if not db_path.is_file():
+        raise FileNotFoundError(f"No download queue found at {db_path}")
+
+    out_path = Path(output).expanduser().resolve() if output else (save_path / "aria2_downloads.txt")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_dir = save_path / "raw"
+
+    with TaskQueue(db_path) as queue:
+        unfinished = queue.get_unfinished(include_failed=include_failed)
+
+    lines: list[str] = []
+    for rec in unfinished:
+        lines.append(rec.url)
+        lines.append(f"  dir={raw_dir.as_posix()}")
+        lines.append(f"  out={rec.filename}")
+        if proxy:
+            lines.append(f"  all-proxy={proxy}")
+        lines.append("")
+
+    tmp = out_path.with_name(out_path.name + ".tmp")
+    tmp.write_text("\n".join(lines), encoding="utf-8")
+    os.replace(tmp, out_path)
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# Single-threaded, memory-safe HDF5 v2 assembly
+# ---------------------------------------------------------------------------
+def build_grid(
+    save_dir: str | Path,
+    output_h5: str | Path,
+    *,
+    register: bool = False,
+    model_id: str | None = None,
+    overwrite: bool = False,
+    wave_range: tuple[float, float] | None = None,
+    resample: Mapping[str, Any] | WaveSpec | None = None,
+    zero_policy: Literal["floor", "nan"] = "floor",
+    dtype: str = "float32",
+) -> Path:
+    """Safely merge completed spectra in ``save_dir`` into a SpecGrid HDF5 v2 file.
+
+    Runs strictly single-threaded and streams each spectrum directly into the
+    chunked compressed HDF5 dataset (O(1) RAM per spectrum), writing explicit
+    flux units, wavelength units, and vacuum/air wavelength frame metadata.
+    """
+    save_path = Path(save_dir).expanduser().resolve()
+    db_path = save_path / _DB_FILENAME
+    if not db_path.is_file():
+        raise FileNotFoundError(f"No download queue found at {db_path}")
+
+    out_path = Path(output_h5).expanduser().resolve()
+    if out_path.exists() and not overwrite:
+        raise FileExistsError(f"Output HDF5 already exists: {out_path} (pass overwrite=True)")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with TaskQueue(db_path) as queue:
+        run_meta = queue.get_meta()
+        done_records = queue.get_done()
+
+    if not done_records:
+        raise GridBuildError(f"No completed tasks found in {save_path}")
+
+    source_name = run_meta.get("source") or done_records[0].source
+    src = get_source(source_name)
+    saved_family = run_meta.get("grid_family")
+    if source_name == "allende2018" and saved_family:
+        from .sources.allende2018 import Allende2018Source
+        src = Allende2018Source(grid_family=saved_family)
+    src_meta = src.meta
+    res_tag = run_meta.get("resolution") or done_records[0].resolution
+    saved_filters = {
+        k: (float(v[0]), float(v[1]))
+        for k, v in (run_meta.get("filters") or {}).items()
+    }
+
+    # Gather spectrum references: either lightweight processed .npy files or raw files
+    tw_file = save_path / "processed" / "target_wave.npy"
+    use_processed = any(bool(r.processed_entries) for r in done_records) and tw_file.is_file()
+
+    # Build a list of (canonical_params_dict, loader_spec)
+    # Canonical naming: map 'mh' -> 'feh' so SpecModel.get_flux(teff=..., logg=..., feh=...) works seamlessly
+    def _canonicalize_params(p: Mapping[str, float]) -> dict[str, float]:
+        out = {}
+        for k, v in p.items():
+            key = "feh" if k == "mh" else k
+            out[key] = float(v)
+        return out
+
+    entries: list[tuple[dict[str, float], Path | None, tuple[TaskRecord, Path] | None]] = []
+    target_wave: np.ndarray | None = None
+    shared_wave: np.ndarray | None = None
+    wave_spec = wave_spec_from_user(resample)
+    norm_wr = _normalize_range(wave_range, "wave_range") if wave_range is not None else None
+
+    if use_processed:
+        target_wave = np.asarray(np.load(tw_file), dtype=np.float64)
+        for rec in done_records:
+            for pe in rec.processed_entries:
+                npy_path = save_path / pe["path"]
+                if npy_path.is_file():
+                    entries.append((_canonicalize_params(pe["params"]), npy_path, None))
+    else:
+        # Read from raw files (single-threaded)
+        shared_dir = save_path / "shared"
+        shared_files = list(shared_dir.glob("*")) if shared_dir.is_dir() else []
+        if shared_files:
+            with HttpFetcher(retries=1) as fetcher:
+                shared_wave = src.fetch_shared_wave(res_tag, fetcher, shared_dir)
+        for rec in done_records:
+            raw_path = save_path / (rec.raw_path or f"raw/{rec.filename}")
+            if not raw_path.is_file():
+                continue
+            item = _record_to_item(rec)
+            for spec_params, wave, _flux in src.iter_spectra(
+                raw_path, item, shared_wave, filters=saved_filters
+            ):
+                if target_wave is None:
+                    tw = _compute_target_wave(
+                        wave_spec=wave_spec,
+                        wave_range=norm_wr,
+                        native_wave=wave,
+                        fallback_range=(float(wave[0]), float(wave[-1])),
+                    )
+                    target_wave = tw if tw is not None else np.asarray(wave, dtype=np.float64)
+                entries.append((_canonicalize_params(spec_params), None, (rec, raw_path)))
+
+    if not entries or target_wave is None:
+        raise GridBuildError(f"No readable spectra found in {save_path}")
+
+    # Determine interpolation axes (>=2 unique values) vs fixed parameters (1 unique value)
+    preferred_order = ("teff", "logg", "feh", "alpha", "cm", "vmicro")
+    all_keys = [k for k in preferred_order if all(k in e[0] for e in entries)]
+    for k in sorted(entries[0][0].keys()):
+        if k not in all_keys and all(k in e[0] for e in entries):
+            all_keys.append(k)
+
+    axis_names: list[str] = []
+    axes: dict[str, np.ndarray] = {}
+    index_maps: dict[str, dict[float, int]] = {}
+    fixed_params: dict[str, float] = {}
+
+    for key in all_keys:
+        vals = np.unique(np.round([e[0][key] for e in entries], 6))
+        if vals.size >= 2:
+            axis_names.append(key)
+            axes[key] = vals.astype(np.float64)
+            index_maps[key] = {round(float(v), 6): i for i, v in enumerate(vals)}
+        elif vals.size == 1:
+            fixed_params[key] = float(vals[0])
+
+    if not axis_names:
+        raise GridBuildError(
+            "Every parameter axis has only 1 unique value; widen at least one range to build a grid."
+        )
+
+    grid_shape = tuple(axes[k].size for k in axis_names)
+    n_wave = int(target_wave.size)
+    out_dtype = np.dtype(dtype)
+    chunk_wave = min(n_wave, 65536)
+    chunks = (1,) * len(grid_shape) + (chunk_wave,)
+
+    grid_id = model_id or f"{src_meta.name}_{res_tag}"
+    tmp_h5 = out_path.with_name(out_path.name + ".tmp")
+    if tmp_h5.exists():
+        tmp_h5.unlink()
+
+    valid_mask = np.zeros(grid_shape, dtype=bool)
+    grid_parameters = {k: np.full(grid_shape, np.nan, dtype=np.float64) for k in axis_names}
+
+    try:
+        with h5py.File(tmp_h5, "w") as h5:
+            h5.create_dataset("wave", data=target_wave)
+            flux_dset = h5.create_dataset(
+                "flux_tensor",
+                shape=grid_shape + (n_wave,),
+                dtype=out_dtype,
+                fillvalue=np.nan,
+                chunks=chunks,
+                compression="gzip",
+                compression_opts=4,
+                shuffle=True,
+            )
+
+            if use_processed:
+                for params, npy_path, _ in entries:
+                    idx = tuple(index_maps[k][round(params[k], 6)] for k in axis_names)
+                    arr = np.asarray(np.load(npy_path), dtype=out_dtype)
+                    if arr.size != n_wave:
+                        raise GridBuildError(
+                            f"{npy_path}: spectrum length {arr.size} != target_wave {n_wave}"
+                        )
+                    flux_dset[idx] = arr
+                    valid_mask[idx] = bool(np.all(np.isfinite(arr)))
+                    for k in axis_names:
+                        grid_parameters[k][idx] = params[k]
+            else:
+                # Stream raw files once per file (handles multi-spectrum files efficiently)
+                seen_files: set[Path] = set()
+                for _params, _npy, raw_info in entries:
+                    assert raw_info is not None
+                    rec, raw_path = raw_info
+                    if raw_path in seen_files:
+                        continue
+                    seen_files.add(raw_path)
+                    item = _record_to_item(rec)
+                    for spec_params, wave, flux in src.iter_spectra(
+                        raw_path, item, shared_wave, filters=saved_filters
+                    ):
+                        cparams = _canonicalize_params(spec_params)
+                        idx = tuple(index_maps[k][round(cparams[k], 6)] for k in axis_names)
+                        if norm_wr is not None:
+                            m = (wave >= norm_wr[0]) & (wave <= norm_wr[1])
+                            wave_use, flux_use = wave[m], flux[m]
+                        else:
+                            wave_use, flux_use = wave, flux
+                        resampled = resample_spectrum(wave_use, flux_use, target_wave)
+                        log_flux = _to_log10_flux(
+                            resampled, zero_policy=zero_policy, dtype=dtype
+                        )
+                        flux_dset[idx] = log_flux
+                        valid_mask[idx] = bool(np.all(np.isfinite(log_flux)))
+                        for k in axis_names:
+                            grid_parameters[k][idx] = cparams[k]
+
+            h5.create_dataset("valid_mask", data=valid_mask)
+            for k in axis_names:
+                h5.create_dataset(f"axes/{k}", data=axes[k])
+            gp_group = h5.create_group("grid_parameters")
+            for k, arr in grid_parameters.items():
+                gp_group.create_dataset(k, data=arr)
+
+            h5.attrs["axis_names"] = [str(n) for n in axis_names]
+            h5.attrs["format_version"] = 2
+
+            metadata = {
+                "id": grid_id,
+                "kind": "archive",
+                "source": src_meta.name,
+                "archive": src_meta.name,
+                "resolution": res_tag,
+                "homepage": src_meta.homepage,
+                "citations": list(src_meta.citations),
+                "reference": src_meta.citations[0] if src_meta.citations else "",
+                "flux_scale": "log10",
+                "flux_units": src_meta.flux_units,
+                "flux_quantity": src_meta.flux_quantity,
+                "flux_kind": "surface",
+                "raw_flux_units": src_meta.raw_flux_units,
+                "wavelength_units": src_meta.wavelength_units,
+                "wave_medium": src_meta.wave_frame,
+                "wave_frame": src_meta.wave_frame,
+                "wave_air_threshold_aa": src_meta.wave_air_threshold_aa,
+                "wave_frame_note": src_meta.wave_frame_note,
+                "abundance_scale": src_meta.abundance_scale,
+                "wave_sampling": _detect_sampling(target_wave),
+                "storage": "dense",
+                "fixed_parameters": fixed_params,
+                "n_nodes": int(valid_mask.size),
+                "n_valid": int(valid_mask.sum()),
+                "is_derived": False,
+                "creation_date": datetime.datetime.now().isoformat(),
+            }
+            for k, v in metadata.items():
+                if v is None:
+                    continue
+                h5.attrs[k] = _encode_attr(v)
+
+        os.replace(tmp_h5, out_path)
+    except Exception:
+        tmp_h5.unlink(missing_ok=True)
+        raise
+
+    if register:
+        _register_grid(grid_id, out_path, src_meta, res_tag)
+
+    logger.info("Built HDF5 grid: %s (shape=%s, n_wave=%d, valid=%d/%d)",
+                out_path, grid_shape, n_wave, int(valid_mask.sum()), int(valid_mask.size))
+    return out_path
+
+
+def _register_grid(grid_id: str, target: Path, src_meta: SourceMeta, res_tag: str) -> None:
+    try:
+        from .. import registry
+
+        reg = registry.get_registry()
+        meta_payload = {
+            "source": src_meta.name,
+            "resolution": res_tag,
+            "homepage": src_meta.homepage,
+            "citations": list(src_meta.citations),
+            "flux_units": src_meta.flux_units,
+            "wavelength_units": src_meta.wavelength_units,
+            "wave_frame": src_meta.wave_frame,
+        }
+        if reg.exists(grid_id):
+            reg.update(
+                grid_id,
+                {
+                    "status": "available",
+                    "filename": target.name,
+                    "path": str(target.parent),
+                    "metadata": meta_payload,
+                },
+            )
+        else:
+            reg.add_archive(
+                model_id=grid_id,
+                filename=target.name,
+                metadata=meta_payload,
+                archive=src_meta.name,
+                release=res_tag,
+            )
+            reg.update(grid_id, {"path": str(target.parent)})
+        reg.save()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not register %s in ModelRegistry: %s", grid_id, exc)
