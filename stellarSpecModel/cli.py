@@ -271,6 +271,220 @@ def cmd_info(args) -> int:
     return 0
 
 
+def _introspect_cli(parser: argparse.ArgumentParser) -> tuple[list[str], dict[str, list[str]], list[str]]:
+    """Collect subcommand names, per-command option flags, and source names from ``parser``."""
+    sub_action = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    cmd_opts: dict[str, list[str]] = {}
+    commands: list[str] = []
+    seen_parsers: set[int] = set()
+    for name, subparser in sub_action.choices.items():
+        if id(subparser) in seen_parsers:
+            continue
+        seen_parsers.add(id(subparser))
+        commands.append(name)
+        opts: list[str] = []
+        for action in subparser._actions:
+            for opt in action.option_strings:
+                if opt not in opts:
+                    opts.append(opt)
+        cmd_opts[name] = opts
+    sources = [m.name for m in list_sources()]
+    return commands, cmd_opts, sources
+
+
+def generate_completion(shell: str, parser: argparse.ArgumentParser | None = None) -> str:
+    """Generate a zero-dependency bash or zsh completion script for ``ssm``."""
+    parser = parser or build_parser()
+    commands, cmd_opts, sources = _introspect_cli(parser)
+    cmds_str = " ".join(commands)
+    srcs_str = " ".join(sources)
+    res_str = "A1 R10000 HiRes 500 1000 2000 5000 10000 20000 50000 100000 300000"
+
+    if shell == "bash":
+        cases = []
+        for cmd in commands:
+            opts_str = " ".join(cmd_opts[cmd])
+            if cmd == "describe":
+                cases.append(
+                    f'        describe)\n'
+                    f'            if [[ "${{cur}}" == -* ]]; then\n'
+                    f'                COMPREPLY=( $(compgen -W "{opts_str}" -- "${{cur}}") )\n'
+                    f'            elif [[ ${{COMP_CWORD}} -eq 2 ]]; then\n'
+                    f'                COMPREPLY=( $(compgen -W "{srcs_str}" -- "${{cur}}") )\n'
+                    f'            fi\n'
+                    f'            ;;'
+                )
+            elif cmd == "download":
+                cases.append(
+                    f'        download)\n'
+                    f'            case "${{prev}}" in\n'
+                    f'                --grid-family)\n'
+                    f'                    COMPREPLY=( $(compgen -W "ns nsc" -- "${{cur}}") ); return 0 ;;\n'
+                    f'                -R|--resolution)\n'
+                    f'                    COMPREPLY=( $(compgen -W "{res_str}" -- "${{cur}}") ); return 0 ;;\n'
+                    f'                --build-h5)\n'
+                    f'                    COMPREPLY=( $(compgen -f -- "${{cur}}") ); return 0 ;;\n'
+                    f'            esac\n'
+                    f'            if [[ "${{cur}}" == -* ]]; then\n'
+                    f'                COMPREPLY=( $(compgen -W "{opts_str}" -- "${{cur}}") )\n'
+                    f'            elif [[ ${{COMP_CWORD}} -eq 2 ]]; then\n'
+                    f'                COMPREPLY=( $(compgen -W "{srcs_str}" -- "${{cur}}") )\n'
+                    f'            elif [[ ${{COMP_CWORD}} -eq 3 ]]; then\n'
+                    f'                COMPREPLY=( $(compgen -d -- "${{cur}}") )\n'
+                    f'            fi\n'
+                    f'            ;;'
+                )
+            elif cmd in ("status", "export-aria2", "build"):
+                cases.append(
+                    f'        {cmd})\n'
+                    f'            case "${{prev}}" in\n'
+                    f'                -o|--output)\n'
+                    f'                    COMPREPLY=( $(compgen -f -- "${{cur}}") ); return 0 ;;\n'
+                    f'            esac\n'
+                    f'            if [[ "${{cur}}" == -* ]]; then\n'
+                    f'                COMPREPLY=( $(compgen -W "{opts_str}" -- "${{cur}}") )\n'
+                    f'            elif [[ ${{COMP_CWORD}} -eq 2 ]]; then\n'
+                    f'                COMPREPLY=( $(compgen -W "{srcs_str}" -- "${{cur}}") $(compgen -d -- "${{cur}}") )\n'
+                    f'            fi\n'
+                    f'            ;;'
+                )
+            elif cmd == "completion":
+                cases.append(
+                    '        completion)\n'
+                    '            if [[ "${cur}" == -* ]]; then\n'
+                    f'                COMPREPLY=( $(compgen -W "{opts_str}" -- "${{cur}}") )\n'
+                    '            elif [[ ${COMP_CWORD} -eq 2 ]]; then\n'
+                    '                COMPREPLY=( $(compgen -W "bash zsh" -- "${cur}") )\n'
+                    '            fi\n'
+                    '            ;;'
+                )
+            else:
+                cases.append(
+                    f'        {cmd})\n'
+                    f'            if [[ "${{cur}}" == -* ]]; then\n'
+                    f'                COMPREPLY=( $(compgen -W "{opts_str}" -- "${{cur}}") )\n'
+                    f'            fi\n'
+                    f'            ;;'
+                )
+        body = "\n".join(cases)
+        return (
+            "# bash completion for ssm (load via: eval \"$(ssm completion bash)\")\n"
+            "_ssm_completion() {\n"
+            "    local cur prev cmd\n"
+            '    cur="${COMP_WORDS[COMP_CWORD]}"\n'
+            '    prev="${COMP_WORDS[COMP_CWORD-1]}"\n'
+            "\n"
+            "    if [[ ${COMP_CWORD} -eq 1 ]]; then\n"
+            f'        COMPREPLY=( $(compgen -W "{cmds_str}" -- "${{cur}}") )\n'
+            "        return 0\n"
+            "    fi\n"
+            "\n"
+            '    cmd="${COMP_WORDS[1]}"\n'
+            '    case "${cmd}" in\n'
+            f"{body}\n"
+            "    esac\n"
+            "}\n"
+            "complete -o default -F _ssm_completion ssm\n"
+        )
+
+    if shell == "zsh":
+        cases = []
+        for cmd in commands:
+            opts_str = " ".join(cmd_opts[cmd])
+            if cmd == "describe":
+                cases.append(
+                    f'        describe)\n'
+                    f'            if [[ "${{cur}}" == -* ]]; then\n'
+                    f'                _values "options" {opts_str}\n'
+                    f'            elif (( CURRENT == 3 )); then\n'
+                    f'                _values "source" $sources\n'
+                    f'            fi\n'
+                    f'            ;;'
+                )
+            elif cmd == "download":
+                cases.append(
+                    f'        download)\n'
+                    f'            case "${{prev}}" in\n'
+                    f'                --grid-family) _values "grid family" ns nsc; return ;;\n'
+                    f'                -R|--resolution) _values "resolution" $resolutions; return ;;\n'
+                    f'                --build-h5) _files; return ;;\n'
+                    f'            esac\n'
+                    f'            if [[ "${{cur}}" == -* ]]; then\n'
+                    f'                _values "options" {opts_str}\n'
+                    f'            elif (( CURRENT == 3 )); then\n'
+                    f'                _values "source" $sources\n'
+                    f'            elif (( CURRENT == 4 )); then\n'
+                    f'                _files -/\n'
+                    f'            fi\n'
+                    f'            ;;'
+                )
+            elif cmd in ("status", "export-aria2", "build"):
+                cases.append(
+                    f'        {cmd})\n'
+                    f'            case "${{prev}}" in\n'
+                    f'                -o|--output) _files; return ;;\n'
+                    f'            esac\n'
+                    f'            if [[ "${{cur}}" == -* ]]; then\n'
+                    f'                _values "options" {opts_str}\n'
+                    f'            elif (( CURRENT == 3 )); then\n'
+                    f'                _alternative "sources:spectral source:({srcs_str})" "directories:directory:_files -/"\n'
+                    f'            fi\n'
+                    f'            ;;'
+                )
+            elif cmd == "completion":
+                cases.append(
+                    '        completion)\n'
+                    '            if [[ "${cur}" == -* ]]; then\n'
+                    f'                _values "options" {opts_str}\n'
+                    '            elif (( CURRENT == 3 )); then\n'
+                    '                _values "shell" bash zsh\n'
+                    '            fi\n'
+                    '            ;;'
+                )
+            else:
+                cases.append(
+                    f'        {cmd})\n'
+                    f'            if [[ "${{cur}}" == -* ]]; then\n'
+                    f'                _values "options" {opts_str}\n'
+                    f'            fi\n'
+                    f'            ;;'
+                )
+        body = "\n".join(cases)
+        return (
+            "#compdef ssm\n"
+            '# zsh completion for ssm (load via: eval "$(ssm completion zsh)")\n'
+            "_ssm() {\n"
+            f"    local -a commands sources resolutions\n"
+            f"    commands=({cmds_str})\n"
+            f"    sources=({srcs_str})\n"
+            f"    resolutions=({res_str})\n"
+            "\n"
+            "    if (( CURRENT == 2 )); then\n"
+            '        _values "ssm command" $commands\n'
+            "        return\n"
+            "    fi\n"
+            "\n"
+            '    local cmd="${words[2]}"\n'
+            '    local prev="${words[CURRENT-1]}"\n'
+            '    local cur="${words[CURRENT]}"\n'
+            "\n"
+            '    case "${cmd}" in\n'
+            f"{body}\n"
+            "    esac\n"
+            "}\n"
+            'if [[ -n ${ZSH_VERSION-} ]]; then\n'
+            "    compdef _ssm ssm 2>/dev/null || true\n"
+            "fi\n"
+        )
+
+    raise ValueError(f"Unsupported shell {shell!r}; choose 'bash' or 'zsh'")
+
+
+def cmd_completion(args) -> int:
+    print(generate_completion(args.shell), end="")
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # parser
 # ---------------------------------------------------------------------------
@@ -355,6 +569,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("model_id")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_info)
+
+    p = sub.add_parser("completion", help="print bash/zsh tab-completion script for ssm")
+    p.add_argument("shell", choices=("bash", "zsh"), help="target shell (bash or zsh)")
+    p.set_defaults(func=cmd_completion)
 
     return parser
 

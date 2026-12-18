@@ -219,6 +219,10 @@ ssm build ./grids/phoenix -o ./grids/phoenix.h5 --register
 # Model registry commands
 ssm list
 ssm info <model_id>
+
+# Enable shell Tab completion (add to ~/.bashrc or ~/.zshrc)
+eval "$(ssm completion bash)"   # for bash
+eval "$(ssm completion zsh)"    # for zsh
 ```
 
 ## Requirements

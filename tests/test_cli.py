@@ -71,3 +71,20 @@ def test_download_save_dir_optional_and_source_name_resolution(tmp_path, monkeyp
     # Source name resolves to <config.download_PATH>/<canonical_source>
     assert _resolve_save_dir("bosz") == (tmp_path / "dl" / "bosz2024").resolve()
     assert _resolve_save_dir("phoenix") == (tmp_path / "dl" / "phoenix").resolve()
+
+
+def test_completion_bash_and_zsh_valid_syntax(capsys):
+    import shutil
+    import subprocess
+
+    for shell in ("bash", "zsh"):
+        assert main(["completion", shell]) == 0
+        script = capsys.readouterr().out
+        assert "phoenix" in script
+        assert "bosz2024" in script
+        assert "--resolution" in script
+        assert "--grid-family" in script
+        exe = shutil.which(shell)
+        if exe:
+            res = subprocess.run([exe, "-n"], input=script, text=True, capture_output=True)
+            assert res.returncode == 0, f"{shell} -n failed: {res.stderr}"
