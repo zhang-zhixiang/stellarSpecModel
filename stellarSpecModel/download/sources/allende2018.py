@@ -323,6 +323,53 @@ class Allende2018Source:
     ) -> np.ndarray | None:
         return None
 
+    def _effective_filters(
+        self, filters: Mapping[str, tuple[float, float]] | None
+    ) -> dict[str, tuple[float, float]]:
+        effective_filters = dict(filters or {})
+        if self.grid_family == "ns":
+            # Default secondary axes in 5D fine grid to solar alpha / vmicro=2 unless specified
+            effective_filters.setdefault("alpha", (0.0, 0.0))
+            effective_filters.setdefault("vmicro", (2.0, 2.0))
+        return effective_filters
+
+    def inspect_file(
+        self,
+        raw_path: Path,
+        item: TaskItem,
+        shared_wave: np.ndarray | None,
+        filters: Mapping[str, tuple[float, float]] | None = None,
+        *,
+        need_wave: bool = False,
+    ) -> tuple[list[dict[str, float]], np.ndarray | None]:
+        """Read only the tiny FERRE ASCII header (<1 KB) without decompressing flux rows."""
+        effective_filters = self._effective_filters(filters)
+        opener = bz2.open if str(raw_path).endswith(".bz2") else open
+        try:
+            with opener(raw_path, "rt", encoding="ascii", errors="replace") as fh:
+                header_lines: list[str] = []
+                for line in fh:
+                    header_lines.append(line)
+                    if line.strip() == "/":
+                        break
+                else:
+                    raise ParseError(f"{raw_path}: FERRE header terminator '/' not found")
+
+            hdr = parse_ferre_header(header_lines)
+            axis_names = hdr["axis_names"]
+            axis_values = hdr["axis_values"]
+            matched: list[dict[str, float]] = []
+            for combo in itertools.product(*axis_values):
+                params = {name: float(val) for name, val in zip(axis_names, combo)}
+                if effective_filters and not params_match(params, effective_filters):
+                    continue
+                matched.append(params)
+            return matched, (hdr["wave"] if need_wave else None)
+        except ParseError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise ParseError(f"Failed to inspect FERRE grid {raw_path}: {exc}") from exc
+
     def iter_spectra(
         self,
         raw_path: Path,
@@ -331,11 +378,7 @@ class Allende2018Source:
         filters: Mapping[str, tuple[float, float]] | None = None,
     ) -> Iterator[tuple[dict[str, float], np.ndarray, np.ndarray]]:
         """Stream a FERRE ``.dat.bz2`` file line-by-line, yielding matching spectra."""
-        effective_filters = dict(filters or {})
-        if self.grid_family == "ns":
-            # Default secondary axes in 5D fine grid to solar alpha / vmicro=2 unless specified
-            effective_filters.setdefault("alpha", (0.0, 0.0))
-            effective_filters.setdefault("vmicro", (2.0, 2.0))
+        effective_filters = self._effective_filters(filters)
 
         opener = bz2.open if str(raw_path).endswith(".bz2") else open
         try:

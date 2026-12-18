@@ -162,6 +162,18 @@ def test_phoenix_medres_r10000_and_a1_zip(tmp_path):
     params, wave, flux = spectra[0]
     assert params == {"teff": 5500.0, "logg": 4.5, "mh": 0.0, "alpha": 0.0}
     assert wave[0] == pytest.approx(3000.0, rel=1e-6)
+
+    # inspect_file(need_wave=False) must only read ZIP central directory (zero member decompression)
+    insp_params, insp_wave = src.inspect_file(
+        zip_path, items[1], None, filters={"teff": (5000, 6000)}, need_wave=False
+    )
+    assert insp_params == [params]
+    assert insp_wave is None
+    insp_params2, insp_wave2 = src.inspect_file(
+        zip_path, items[1], None, filters={"teff": (5000, 6000)}, need_wave=True
+    )
+    assert insp_params2 == [params]
+    np.testing.assert_allclose(insp_wave2, wave)
     np.testing.assert_allclose(flux, 1.0e7, rtol=1e-5)
 
     # Also test A1 linear WCS (CRVAL1=3000, CDELT1=0.1, CTYPE1='AWAV')
@@ -257,71 +269,6 @@ def test_bosz2017_list_and_pi_flux(tmp_path):
     assert src.meta.wave_frame == "vacuum"
 
 
-def test_phoenix_medres_r10000_and_a1_zip(tmp_path):
-    from stellarSpecModel.download.sources.phoenix import _MEDRES_DIRS
-
-    r10k_html = """<html><body><pre>
-<a href="PHOENIX-ACES-AGSS-COND-2011_R10000FITS_Z%2B0.5.zip">x</a> 19-Apr-2013 10:49 591037501
-<a href="PHOENIX-ACES-AGSS-COND-2011_R10000FITS_Z-0.0.Alpha%3D%2B0.20.zip">x</a> 19-Apr-2013 10:39 347563897
-<a href="PHOENIX-ACES-AGSS-COND-2011_R10000FITS_Z-0.0.zip">x</a> 19-Apr-2013 10:37 588544803
-</pre></body></html>"""
-
-    src = PhoenixSource()
-    fetcher = _StubFetcher({f"{_MEDRES_DIRS['R10000']}/": r10k_html})
-    items = src.list_items(
-        {"teff": (5000, 6000), "logg": (4.0, 5.0), "mh": (0.0, 0.5)},
-        "R10000",
-        fetcher,
-        tmp_path / "meta",
-    )
-    assert len(items) == 2
-    assert items[0].expected_size == 591037501
-    assert items[1].expected_size == 588544803
-    assert items[0].extra["file_format"] == "zip"
-    assert src.fetch_shared_wave("R10000", fetcher, tmp_path / "shared") is None
-
-    # Create a synthetic R10000 zip (AWAV-LOG) and verify member filtering + WCS + 1e-8 conversion
-    zip_path = tmp_path / "r10000.zip"
-    with zipfile.ZipFile(zip_path, "w") as zf:
-        for teff, val in ((5500, 1.0e15), (9000, 9.0e15)):
-            buf = io.BytesIO()
-            hdu = fits.PrimaryHDU(np.full(10, val, dtype=np.float32))
-            hdu.header["CRVAL1"] = float(np.log(3000.0))
-            hdu.header["CDELT1"] = 1e-5
-            hdu.header["CTYPE1"] = "AWAV-LOG"
-            hdu.header["BUNIT"] = "erg/s/cm^2/cm"
-            hdu.writeto(buf)
-            zf.writestr(f"lte0{teff}-4.50-0.0.PHOENIX-ACES-AGSS-COND-2011-HiRes.fits", buf.getvalue())
-
-    spectra = list(src.iter_spectra(zip_path, items[1], None, filters={"teff": (5000, 6000)}))
-    assert len(spectra) == 1
-    params, wave, flux = spectra[0]
-    assert params == {"teff": 5500.0, "logg": 4.5, "mh": 0.0, "alpha": 0.0}
-    assert wave[0] == pytest.approx(3000.0, rel=1e-6)
-    np.testing.assert_allclose(flux, 1.0e7, rtol=1e-5)
-
-    # Also test A1 linear WCS (CRVAL1=3000, CDELT1=0.1, CTYPE1='AWAV')
-    a1_zip = tmp_path / "a1.zip"
-    with zipfile.ZipFile(a1_zip, "w") as zf:
-        buf = io.BytesIO()
-        hdu = fits.PrimaryHDU(np.full(5, 2.0e15, dtype=np.float32))
-        hdu.header["CRVAL1"] = 3000.0
-        hdu.header["CDELT1"] = 0.1
-        hdu.header["CTYPE1"] = "AWAV"
-        hdu.header["BUNIT"] = "erg/s/cm^2/cm"
-        hdu.writeto(buf)
-        zf.writestr("lte05800-4.50-0.0.PHOENIX-ACES-AGSS-COND-2011-HiRes.fits", buf.getvalue())
-
-    a1_item = TaskItem(
-        task_id="A1/z.zip", url="", filename="A1/z.zip",
-        params={"mh": 0.0, "alpha": 0.0}, resolution="A1", extra={"alpha": "0.0"},
-    )
-    a1_specs = list(src.iter_spectra(a1_zip, a1_item, None, filters={"teff": (5000, 6000)}))
-    assert len(a1_specs) == 1
-    np.testing.assert_allclose(a1_specs[0][1], [3000.0, 3000.1, 3000.2, 3000.3, 3000.4])
-    np.testing.assert_allclose(a1_specs[0][2], 2.0e7, rtol=1e-5)
-
-
 def test_allende2018_block_filter_and_ferre_stream(tmp_path):
     # Default family is fine 5D 'ns'
     src_ns = Allende2018Source()
@@ -405,3 +352,14 @@ def test_allende2018_block_filter_and_ferre_stream(tmp_path):
     assert spectra[1][0] == {"mh": 0.0, "teff": 5500.0, "logg": 5.0}
     np.testing.assert_allclose(spectra[0][2], 4.0 * np.pi * 70.0)
     np.testing.assert_allclose(spectra[1][2], 4.0 * np.pi * 80.0)
+
+    # inspect_file reads only the header (<1 KB) without parsing flux rows
+    insp_params, insp_wave = src_nsc.inspect_file(
+        ferre_path,
+        items[0],
+        None,
+        filters={"mh": (0.0, 0.0), "teff": (5500.0, 5500.0)},
+        need_wave=True,
+    )
+    assert insp_params == [spectra[0][0], spectra[1][0]]
+    np.testing.assert_allclose(insp_wave, spectra[0][1])

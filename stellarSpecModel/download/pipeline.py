@@ -926,23 +926,57 @@ def build_grid(
                 scan_iter = scan_bar
             except ImportError:
                 scan_bar = None
+        def _inspect_raw(
+            raw_path: Path,
+            item: TaskItem,
+            *,
+            need_wave: bool,
+        ) -> tuple[list[dict[str, float]], np.ndarray | None]:
+            if hasattr(src, "inspect_file"):
+                return src.inspect_file(
+                    raw_path, item, shared_wave, filters=saved_filters, need_wave=need_wave
+                )
+            if item.extra.get("multi_spectrum") != "true":
+                if not need_wave:
+                    return [dict(item.params)], None
+                if shared_wave is not None:
+                    return [dict(item.params)], shared_wave
+                first = next(
+                    iter(src.iter_spectra(raw_path, item, shared_wave, filters=saved_filters)),
+                    None,
+                )
+                if first is None:
+                    return [], None
+                return [first[0]], first[1]
+            # Fallback for custom multi-spectrum sources without inspect_file()
+            params_list: list[dict[str, float]] = []
+            wave_out: np.ndarray | None = None
+            for spec_params, wave, _flux in src.iter_spectra(
+                raw_path, item, shared_wave, filters=saved_filters
+            ):
+                if wave_out is None and need_wave:
+                    wave_out = wave
+                params_list.append(spec_params)
+            return params_list, wave_out
+
         try:
             for rec in scan_iter:
                 raw_path = save_path / (rec.raw_path or f"raw/{rec.filename}")
                 if not raw_path.is_file():
                     continue
                 item = _record_to_item(rec)
-                for spec_params, wave, _flux in src.iter_spectra(
-                    raw_path, item, shared_wave, filters=saved_filters
-                ):
-                    if target_wave is None:
-                        tw = _compute_target_wave(
-                            wave_spec=wave_spec,
-                            wave_range=norm_wr,
-                            native_wave=wave,
-                            fallback_range=(float(wave[0]), float(wave[-1])),
-                        )
-                        target_wave = tw if tw is not None else np.asarray(wave, dtype=np.float64)
+                params_list, wave = _inspect_raw(
+                    raw_path, item, need_wave=(target_wave is None)
+                )
+                if target_wave is None and wave is not None:
+                    tw = _compute_target_wave(
+                        wave_spec=wave_spec,
+                        wave_range=norm_wr,
+                        native_wave=wave,
+                        fallback_range=(float(wave[0]), float(wave[-1])),
+                    )
+                    target_wave = tw if tw is not None else np.asarray(wave, dtype=np.float64)
+                for spec_params in params_list:
                     entries.append((_canonicalize_params(spec_params), None, (rec, raw_path)))
         finally:
             if scan_bar is not None:

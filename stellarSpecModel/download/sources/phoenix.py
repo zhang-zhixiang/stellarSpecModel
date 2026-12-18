@@ -382,6 +382,69 @@ class PhoenixSource:
 
         yield dict(item.params), shared_wave, _convert_phoenix_flux(flux, bunit)
 
+    @staticmethod
+    def _select_medres_members(
+        zf: zipfile.ZipFile,
+        item: TaskItem,
+        filters: Mapping[str, tuple[float, float]] | None,
+    ) -> list[tuple[str, dict[str, float]]]:
+        """Select matching FITS members from a PHOENIX MedRes zip central directory."""
+        filters = filters or {}
+        alpha_val = float(item.extra.get("alpha", item.params.get("alpha", 0.0)))
+        selected: dict[tuple, tuple[str, str, dict[str, float]]] = {}
+        for member in zf.namelist():
+            base = member.rsplit("/", 1)[-1]
+            match = _NAME_RE.match(base)
+            if match is None:
+                continue
+            prefix, teff_s, logg_s, feh_s = match.groups()
+            params = {
+                "teff": float(teff_s),
+                "logg": float(logg_s),
+                "mh": float(feh_s),
+                "alpha": alpha_val,
+            }
+            if filters and not params_match(params, filters):
+                continue
+            key = tuple(round(params[k], 6) for k in ("teff", "logg", "mh", "alpha"))
+            if key not in selected or (prefix == "lte" and selected[key][1] != "lte"):
+                selected[key] = (member, prefix, params)
+        return [(selected[k][0], selected[k][2]) for k in sorted(selected)]
+
+    def inspect_file(
+        self,
+        raw_path: Path,
+        item: TaskItem,
+        shared_wave: np.ndarray | None,
+        filters: Mapping[str, tuple[float, float]] | None = None,
+        *,
+        need_wave: bool = False,
+    ) -> tuple[list[dict[str, float]], np.ndarray | None]:
+        """Inspect params (and optionally wavelength) without full archive decompression."""
+        if item.resolution in _MEDRES_DIRS or str(raw_path).lower().endswith(".zip"):
+            try:
+                with zipfile.ZipFile(raw_path, "r") as zf:
+                    selected = self._select_medres_members(zf, item, filters)
+                    params_list = [p for _, p in selected]
+                    wave: np.ndarray | None = None
+                    if need_wave and selected:
+                        from astropy.io import fits
+
+                        first_member = selected[0][0]
+                        with fits.open(io.BytesIO(zf.read(first_member)), memmap=False) as hdul:
+                            hdr = hdul[0].header
+                            n_pix = int(hdr.get("NAXIS1", 0)) or int(np.asarray(hdul[0].data).size)
+                            wave = _wcs_wave_from_header(hdr, n_pix)
+                    return params_list, wave
+            except ParseError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise ParseError(f"Failed to inspect PHOENIX MedRes zip {raw_path}: {exc}") from exc
+
+        if need_wave and shared_wave is None:
+            raise ParseError("PHOENIX HiRes spectra require the shared wavelength array")
+        return [dict(item.params)], (shared_wave if need_wave else None)
+
     def _iter_medres_zip(
         self,
         zip_path: Path,
@@ -391,33 +454,10 @@ class PhoenixSource:
     ) -> Iterator[tuple[dict[str, float], np.ndarray, np.ndarray]]:
         from astropy.io import fits
 
-        filters = filters or {}
-        alpha_val = float(item.extra.get("alpha", item.params.get("alpha", 0.0)))
-
         try:
             with zipfile.ZipFile(zip_path, "r") as zf:
-                # Filter member names first and prefer 'lte' over 'nlte'
-                selected: dict[tuple, tuple[str, str, dict[str, float]]] = {}
-                for member in zf.namelist():
-                    base = member.rsplit("/", 1)[-1]
-                    match = _NAME_RE.match(base)
-                    if match is None:
-                        continue
-                    prefix, teff_s, logg_s, feh_s = match.groups()
-                    params = {
-                        "teff": float(teff_s),
-                        "logg": float(logg_s),
-                        "mh": float(feh_s),
-                        "alpha": alpha_val,
-                    }
-                    if filters and not params_match(params, filters):
-                        continue
-                    key = tuple(round(params[k], 6) for k in ("teff", "logg", "mh", "alpha"))
-                    if key not in selected or (prefix == "lte" and selected[key][1] != "lte"):
-                        selected[key] = (member, prefix, params)
-
-                for key in sorted(selected):
-                    member, _prefix, params = selected[key]
+                selected = self._select_medres_members(zf, item, filters)
+                for member, params in selected:
                     raw_bytes = zf.read(member)
                     with fits.open(io.BytesIO(raw_bytes), memmap=False) as hdul:
                         flux = np.asarray(hdul[0].data, dtype=np.float64)

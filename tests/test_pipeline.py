@@ -354,3 +354,71 @@ def test_prevents_mixing_resolution_or_conflicting_post_process(mock_server, tmp
     assert grid.wave[-1] == pytest.approx(6500.0)
     assert grid.n_wave == 41  # (6500 - 4500) / 50 + 1
     assert np.all(np.isfinite(grid.flux_tensor))
+
+
+def test_build_grid_from_raw_decompresses_each_file_only_once(tmp_path, monkeypatch):
+    """Building from raw PHOENIX MedRes .zip must never call iter_spectra twice per file."""
+    import zipfile
+    from stellarSpecModel.download.sources.phoenix import PhoenixSource
+
+    save_dir = tmp_path / "phoenix_medres"
+    raw_dir = save_dir / "raw" / "R10000"
+    raw_dir.mkdir(parents=True)
+
+    zip_path = raw_dir / "PHOENIX-ACES-AGSS-COND-2011_R10000FITS_Z-0.0.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        for teff in (5000, 6000):
+            for logg in (4.0, 4.5):
+                buf = io.BytesIO()
+                hdu = fits.PrimaryHDU(np.full(32, float(teff + logg * 100) * 1e8, dtype=np.float32))
+                hdu.header["CRVAL1"] = float(np.log(4000.0))
+                hdu.header["CDELT1"] = 1e-3
+                hdu.header["CTYPE1"] = "AWAV-LOG"
+                hdu.header["BUNIT"] = "erg/s/cm^2/cm"
+                hdu.writeto(buf)
+                zf.writestr(
+                    f"lte0{teff}-{logg:.2f}-0.0.PHOENIX-ACES-AGSS-COND-2011-HiRes.fits",
+                    buf.getvalue(),
+                )
+
+    rel = "R10000/PHOENIX-ACES-AGSS-COND-2011_R10000FITS_Z-0.0.zip"
+    with TaskQueue(save_dir / "download_state.sqlite3") as q:
+        q.set_meta(
+            {
+                "source": "phoenix",
+                "resolution": "R10000",
+                "filters": {"teff": [5000.0, 6000.0], "logg": [4.0, 4.5], "mh": [0.0, 0.0]},
+            }
+        )
+        q.upsert_tasks(
+            [
+                TaskItem(
+                    task_id=rel,
+                    url="https://example.org/r10k.zip",
+                    filename=rel,
+                    params={"mh": 0.0, "alpha": 0.0},
+                    resolution="R10000",
+                    extra={"file_format": "zip", "multi_spectrum": "true", "alpha": "0.0"},
+                )
+            ],
+            source="phoenix",
+        )
+        q.mark_done(rel, raw_path=f"raw/{rel}")
+
+    iter_calls = 0
+    orig_iter = PhoenixSource.iter_spectra
+
+    def _counting_iter(self, *args, **kwargs):
+        nonlocal iter_calls
+        iter_calls += 1
+        yield from orig_iter(self, *args, **kwargs)
+
+    monkeypatch.setattr(PhoenixSource, "iter_spectra", _counting_iter)
+
+    out_h5 = build_grid(save_dir, tmp_path / "medres.h5", progress=False)
+    assert iter_calls == 1
+    grid = SpecGrid.from_hdf5(out_h5, lazy=False)
+    assert grid.shape == (2, 2)
+    assert grid.axis_names == ("teff", "logg")
+    assert grid.metadata["fixed_parameters"] == {"feh": 0.0, "alpha": 0.0}
+    assert np.all(np.isfinite(grid.flux_tensor))
