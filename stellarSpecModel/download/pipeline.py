@@ -668,6 +668,7 @@ def download_grid(
                 overwrite=True,
                 wave_range=pp_config.wave_range if pp_config else None,
                 resample=pp_config.resample if pp_config else None,
+                progress=progress,
             )
 
         return DownloadSummary(
@@ -738,7 +739,7 @@ def export_aria2(
 # ---------------------------------------------------------------------------
 def build_grid(
     save_dir: str | Path,
-    output_h5: str | Path,
+    output_h5: str | Path | None = None,
     *,
     register: bool = False,
     model_id: str | None = None,
@@ -747,25 +748,20 @@ def build_grid(
     resample: Mapping[str, Any] | WaveSpec | None = None,
     zero_policy: Literal["floor", "nan"] = "floor",
     dtype: str = "float32",
+    progress: bool = True,
 ) -> Path:
     """Safely merge completed spectra in ``save_dir`` into a SpecGrid HDF5 v2 file.
 
     Runs strictly single-threaded and streams each spectrum directly into the
     chunked compressed HDF5 dataset (O(1) RAM per spectrum), writing explicit
     flux units, wavelength units, and vacuum/air wavelength frame metadata.
+    When ``output_h5`` is omitted, writes to ``<config.grid_PATH>/<model_id>.h5``.
     """
-    if save_dir is None:
-        save_path = default_save_dir(meta.name)
-    else:
-        save_path = Path(save_dir).expanduser().resolve()
+    t0 = time.monotonic()
+    save_path = Path(save_dir).expanduser().resolve()
     db_path = save_path / _DB_FILENAME
     if not db_path.is_file():
         raise FileNotFoundError(f"No download queue found at {db_path}")
-
-    out_path = Path(output_h5).expanduser().resolve()
-    if out_path.exists() and not overwrite:
-        raise FileExistsError(f"Output HDF5 already exists: {out_path} (pass overwrite=True)")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
 
     with TaskQueue(db_path) as queue:
         run_meta = queue.get_meta()
@@ -782,6 +778,15 @@ def build_grid(
         src = Allende2018Source(grid_family=saved_family)
     src_meta = src.meta
     res_tag = run_meta.get("resolution") or done_records[0].resolution
+    grid_id = model_id or f"{src_meta.name}_{res_tag}"
+
+    if output_h5 is None:
+        out_path = (Path(config.grid_PATH).expanduser() / f"{grid_id}.h5").resolve()
+    else:
+        out_path = Path(output_h5).expanduser().resolve()
+    if out_path.exists() and not overwrite:
+        raise FileExistsError(f"Output HDF5 already exists: {out_path} (pass overwrite=True)")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     saved_filters = {
         k: (float(v[0]), float(v[1]))
         for k, v in (run_meta.get("filters") or {}).items()
@@ -818,25 +823,44 @@ def build_grid(
         shared_dir = save_path / "shared"
         shared_files = list(shared_dir.glob("*")) if shared_dir.is_dir() else []
         if shared_files:
-            with HttpFetcher(retries=1) as fetcher:
+            with HttpFetcher(retries=1, show_progress=progress) as fetcher:
                 shared_wave = src.fetch_shared_wave(res_tag, fetcher, shared_dir)
-        for rec in done_records:
-            raw_path = save_path / (rec.raw_path or f"raw/{rec.filename}")
-            if not raw_path.is_file():
-                continue
-            item = _record_to_item(rec)
-            for spec_params, wave, _flux in src.iter_spectra(
-                raw_path, item, shared_wave, filters=saved_filters
-            ):
-                if target_wave is None:
-                    tw = _compute_target_wave(
-                        wave_spec=wave_spec,
-                        wave_range=norm_wr,
-                        native_wave=wave,
-                        fallback_range=(float(wave[0]), float(wave[-1])),
-                    )
-                    target_wave = tw if tw is not None else np.asarray(wave, dtype=np.float64)
-                entries.append((_canonicalize_params(spec_params), None, (rec, raw_path)))
+        scan_iter = done_records
+        scan_bar = None
+        if progress and done_records:
+            try:
+                from tqdm.auto import tqdm
+                scan_bar = tqdm(
+                    done_records,
+                    desc=f"Scanning {src_meta.name}",
+                    unit="file",
+                    file=sys.stderr,
+                    dynamic_ncols=True,
+                )
+                scan_iter = scan_bar
+            except ImportError:
+                scan_bar = None
+        try:
+            for rec in scan_iter:
+                raw_path = save_path / (rec.raw_path or f"raw/{rec.filename}")
+                if not raw_path.is_file():
+                    continue
+                item = _record_to_item(rec)
+                for spec_params, wave, _flux in src.iter_spectra(
+                    raw_path, item, shared_wave, filters=saved_filters
+                ):
+                    if target_wave is None:
+                        tw = _compute_target_wave(
+                            wave_spec=wave_spec,
+                            wave_range=norm_wr,
+                            native_wave=wave,
+                            fallback_range=(float(wave[0]), float(wave[-1])),
+                        )
+                        target_wave = tw if tw is not None else np.asarray(wave, dtype=np.float64)
+                    entries.append((_canonicalize_params(spec_params), None, (rec, raw_path)))
+        finally:
+            if scan_bar is not None:
+                scan_bar.close()
 
     if not entries or target_wave is None:
         raise GridBuildError(f"No readable spectra found in {save_path}")
@@ -873,13 +897,32 @@ def build_grid(
     chunk_wave = min(n_wave, 65536)
     chunks = (1,) * len(grid_shape) + (chunk_wave,)
 
-    grid_id = model_id or f"{src_meta.name}_{res_tag}"
     tmp_h5 = out_path.with_name(out_path.name + ".tmp")
     if tmp_h5.exists():
         tmp_h5.unlink()
 
     valid_mask = np.zeros(grid_shape, dtype=bool)
     grid_parameters = {k: np.full(grid_shape, np.nan, dtype=np.float64) for k in axis_names}
+
+    if progress:
+        _emit_status(
+            f"[build] Assembling {grid_id} -> {out_path} "
+            f"(axes={axis_names}, shape={grid_shape}, n_wave={n_wave}, spectra={len(entries)})"
+        )
+
+    write_bar = None
+    if progress:
+        try:
+            from tqdm.auto import tqdm
+            write_bar = tqdm(
+                total=len(entries),
+                desc=f"Building {out_path.name}",
+                unit="spec",
+                file=sys.stderr,
+                dynamic_ncols=True,
+            )
+        except ImportError:
+            write_bar = None
 
     try:
         with h5py.File(tmp_h5, "w") as h5:
@@ -907,6 +950,8 @@ def build_grid(
                     valid_mask[idx] = bool(np.all(np.isfinite(arr)))
                     for k in axis_names:
                         grid_parameters[k][idx] = params[k]
+                    if write_bar is not None:
+                        write_bar.update(1)
             else:
                 # Stream raw files once per file (handles multi-spectrum files efficiently)
                 seen_files: set[Path] = set()
@@ -935,6 +980,8 @@ def build_grid(
                         valid_mask[idx] = bool(np.all(np.isfinite(log_flux)))
                         for k in axis_names:
                             grid_parameters[k][idx] = cparams[k]
+                        if write_bar is not None:
+                            write_bar.update(1)
 
             h5.create_dataset("valid_mask", data=valid_mask)
             for k in axis_names:
@@ -983,10 +1030,22 @@ def build_grid(
     except Exception:
         tmp_h5.unlink(missing_ok=True)
         raise
+    finally:
+        if write_bar is not None:
+            write_bar.close()
 
     if register:
         _register_grid(grid_id, out_path, src_meta, res_tag)
 
+    elapsed = time.monotonic() - t0
+    h5_size = out_path.stat().st_size if out_path.is_file() else 0
+    if progress:
+        reg_note = f", registered as '{grid_id}'" if register else ""
+        _emit_status(
+            f"[build] Done: {out_path} ({format_bytes(h5_size)}, "
+            f"shape={grid_shape}, valid={int(valid_mask.sum())}/{int(valid_mask.size)}, "
+            f"elapsed={elapsed:.1f}s{reg_note})"
+        )
     logger.info("Built HDF5 grid: %s (shape=%s, n_wave=%d, valid=%d/%d)",
                 out_path, grid_shape, n_wave, int(valid_mask.sum()), int(valid_mask.size))
     return out_path

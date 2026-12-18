@@ -242,6 +242,7 @@ def cmd_build(args) -> int:
         overwrite=args.overwrite,
         wave_range=args.wave_range,
         resample=args.resample,
+        progress=not args.json,
     )
     if args.json:
         print(json.dumps({"hdf5_path": str(out)}))
@@ -552,7 +553,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("build", help="merge a downloaded directory into a SpecGrid HDF5 file")
     p.add_argument("save_dir", help="download directory or source name (uses default download path)")
-    p.add_argument("-o", "--output", required=True, help="output .h5 path")
+    p.add_argument(
+        "-o", "--output",
+        default=None,
+        help=f"output .h5 path (default: {config.grid_PATH}<model_id>.h5)",
+    )
     p.add_argument("--wave-range", type=_range, default=None, metavar="MIN:MAX")
     p.add_argument("--resample", type=_resample, default=None)
     p.add_argument("--model-id", default=None)

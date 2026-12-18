@@ -226,9 +226,20 @@ def test_partial_failure_resumes_and_exports_aria2(mock_server, tmp_path):
     assert s2.failed == 0
 
     # Standalone single-threaded build_grid works after resume
-    out_h5 = build_grid(save_dir, tmp_path / "merged.h5")
+    out_h5 = build_grid(save_dir, tmp_path / "merged.h5", progress=False)
     grid = SpecGrid.from_hdf5(out_h5, lazy=False)
     assert int(grid.valid_mask.sum()) == 8
+
+    # Omitting output_h5 defaults to <config.grid_PATH>/<model_id>.h5
+    from stellarSpecModel import config
+    old_grid_path = config.grid_PATH
+    try:
+        config.grid_PATH = str(tmp_path / "default_grids")
+        default_h5 = build_grid(save_dir, model_id="my_phx", progress=True)
+        assert default_h5 == (tmp_path / "default_grids" / "my_phx.h5").resolve()
+        assert default_h5.is_file()
+    finally:
+        config.grid_PATH = old_grid_path
 
 
 def test_custom_post_process_callable(mock_server, tmp_path):

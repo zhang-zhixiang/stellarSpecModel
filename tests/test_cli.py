@@ -68,6 +68,12 @@ def test_download_save_dir_optional_and_source_name_resolution(tmp_path, monkeyp
     args_with_dir = parser.parse_args(["download", "phoenix", "./custom", "--teff", "5000:6000"])
     assert args_with_dir.save_dir == "./custom"
 
+    # build -o/--output is also optional
+    args_build = parser.parse_args(["build", "phoenix", "--register"])
+    assert args_build.save_dir == "phoenix"
+    assert args_build.output is None
+    assert args_build.register is True
+
     # Source name resolves to <config.download_PATH>/<canonical_source>
     assert _resolve_save_dir("bosz") == (tmp_path / "dl" / "bosz2024").resolve()
     assert _resolve_save_dir("phoenix") == (tmp_path / "dl" / "phoenix").resolve()

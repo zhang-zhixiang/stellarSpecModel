@@ -213,8 +213,8 @@ ssm download phoenix ./grids/phoenix --teff 5000:7000 --logg 2.5:5.0 \
 
 # Inspect SQLite queue status, export aria2c manifest, or merge HDF5 separately (accepts save_dir or source name)
 ssm status bosz2024
-ssm export-aria2 ./grids/phoenix -o todo.aria2
-ssm build ./grids/phoenix -o ./grids/phoenix.h5 --register
+ssm export-aria2 phoenix -o todo.aria2
+ssm build phoenix --register   # defaults output to ~/.stellarSpecModel/grid_data/<model_id>.h5
 
 # Model registry commands
 ssm list
