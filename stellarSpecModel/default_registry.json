@@ -5,11 +5,6 @@
             "kind": "official",
             "status": "available",
             "filename": "marcs_base_grid.h5",
-            "download": {
-                "url": "https://example-data-server.org/models/marcs_2014_v1_base.h5",
-                "checksum": "md5:8f4c2b9a1d...",
-                "size_mb": 1250
-            },
             "metadata": {
                 "model_name": "MARCS",
                 "reference": "Gustafsson et al. 2008, A&A, 486, 951",

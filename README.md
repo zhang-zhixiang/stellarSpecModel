@@ -233,7 +233,6 @@ To run `StellarSpecModel`, the following packages are required:
 
 - `numpy`, `scipy`, `astropy`, `h5py`, `tqdm`, `requests`
 - `pyphot`, `matplotlib`, `extinction`, [`spectool`](https://github.com/zhang-zhixiang/spectool) (only for the SED modules)
-- `selenium` (optional, only for the legacy MARCS/BT-Cond grid downloader)
 
 ## Installation
 

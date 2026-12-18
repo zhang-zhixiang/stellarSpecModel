@@ -35,3 +35,15 @@ def test_specgrid_shape_and_validation(tiny_grid):
     with pytest.raises(ValueError):
         SpecGrid(tiny_grid.wave, tiny_grid.axes, tiny_grid.axis_names,
                  tiny_grid.flux_tensor[..., :-1])
+
+
+def test_legacy_fetch_grid_local_only(isolated_paths):
+    from stellarSpecModel import config
+
+    with pytest.raises(FileNotFoundError, match="MARCS_grid.hdf5"):
+        config.fetch_grid("MARCS")
+
+    grid_file = isolated_paths / "grids" / "MARCS_grid.hdf5"
+    grid_file.parent.mkdir(parents=True, exist_ok=True)
+    grid_file.write_bytes(b"placeholder")
+    assert config.fetch_grid("MARCS") == str(grid_file)

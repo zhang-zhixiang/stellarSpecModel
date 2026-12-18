@@ -56,8 +56,9 @@ def isolated_registry(tmp_path, monkeypatch):
 
 @pytest.fixture
 def isolated_paths(tmp_path, monkeypatch):
-    monkeypatch.setattr(config, 'archive_PATH', str(tmp_path / 'archive'))
+    monkeypatch.setattr(config, 'download_PATH', str(tmp_path / 'download'))
     monkeypatch.setattr(config, 'grid_PATH', str(tmp_path / 'grids'))
+    monkeypatch.setattr(config, 'grid_data_dir', str(tmp_path / 'grids'))
     monkeypatch.setattr(config, 'cache_PATH', str(tmp_path / 'cache'))
     return tmp_path
 
