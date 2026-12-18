@@ -1,3 +1,4 @@
+import copy
 import os
 import json
 import hashlib
@@ -6,11 +7,39 @@ from pathlib import Path
 from scipy.interpolate import RegularGridInterpolator
 from tqdm.auto import tqdm
 from .grid import SpecGrid
-from .excepts import AliasAlreadyExistsError
+from .excepts import AliasAlreadyExistsError, WavelengthOutOfBoundsError
+from .preprocess.builder import _detect_sampling
+from .preprocess.resample import resample_spectrum
 from . import config
 from . import registry
 import logging
 logger = logging.getLogger(__name__)
+
+
+def _json_safe(obj):
+    """Recursively convert numpy arrays/scalars and tuples into JSON-serializable values."""
+    if isinstance(obj, np.ndarray):
+        arr = (
+            np.asarray(obj, dtype=np.float64)
+            if np.issubdtype(obj.dtype, np.number)
+            else np.asarray(obj)
+        )
+        return {
+            "__ndarray__": True,
+            "shape": list(arr.shape),
+            "dtype": str(arr.dtype),
+            "sha256": hashlib.sha256(arr.tobytes()).hexdigest(),
+        }
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, dict):
+        return {
+            str(k): _json_safe(v)
+            for k, v in sorted(obj.items(), key=lambda kv: str(kv[0]))
+        }
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
 
 
 modelRegistry = None
@@ -116,31 +145,96 @@ class SpecModel:
         loaded_grid = SpecGrid.from_hdf5(filepath, lazy=lazy)
         return cls(loaded_grid)
 
+    @staticmethod
+    def _normalize_wavelength_dict(wavelength: dict | None) -> dict:
+        """Normalize both flat and nested ``wavelength`` dicts into a canonical form."""
+        if wavelength is None or wavelength == {}:
+            return {}
+        if not isinstance(wavelength, dict):
+            raise ValueError(f"'wavelength' must be a dict, got {type(wavelength).__name__}.")
+
+        allowed_top = {"range", "method", "step", "grid", "resample"}
+        unknown = set(wavelength.keys()) - allowed_top
+        if unknown:
+            raise ValueError(
+                f"Unknown wavelength option(s): {sorted(unknown)}. "
+                f"Allowed keys: {sorted(allowed_top)}."
+            )
+
+        out: dict = {}
+        if wavelength.get("range") is not None:
+            r = wavelength["range"]
+            if not isinstance(r, (tuple, list, np.ndarray)) or len(r) != 2:
+                raise ValueError("'range' must be a 2-element (min, max) sequence.")
+            lo, hi = float(r[0]), float(r[1])
+            if not (np.isfinite(lo) and np.isfinite(hi)) or hi <= lo:
+                raise ValueError(
+                    f"'range' must satisfy min < max with finite values, got {(lo, hi)}."
+                )
+            out["range"] = [lo, hi]
+
+        has_resample = wavelength.get("resample") is not None
+        has_flat_resample = any(
+            wavelength.get(k) is not None for k in ("method", "step", "grid")
+        )
+        if has_resample and has_flat_resample:
+            raise ValueError(
+                "Cannot mix 'resample' with top-level 'method', 'step', or 'grid'."
+            )
+
+        if has_resample:
+            rs = wavelength["resample"]
+            if isinstance(rs, dict):
+                allowed_rs = {"method", "step", "grid"}
+                unknown_rs = set(rs.keys()) - allowed_rs
+                if unknown_rs:
+                    raise ValueError(
+                        f"Unknown 'resample' option(s): {sorted(unknown_rs)}. "
+                        f"Allowed keys: {sorted(allowed_rs)}."
+                    )
+                if rs.get("grid") is not None:
+                    if rs.get("method") is not None or rs.get("step") is not None:
+                        raise ValueError("'grid' cannot be used together with 'method' or 'step'.")
+                    out["grid"] = np.asarray(rs["grid"], dtype=np.float64)
+                else:
+                    if rs.get("method") is not None:
+                        out["method"] = str(rs["method"])
+                    if rs.get("step") is not None:
+                        out["step"] = float(rs["step"])
+            elif isinstance(rs, (np.ndarray, list, tuple)):
+                out["grid"] = np.asarray(rs, dtype=np.float64)
+            else:
+                raise ValueError(
+                    "'resample' must be a dict ({'method', 'step'}) or a 1D wavelength array."
+                )
+        else:
+            if wavelength.get("grid") is not None:
+                out["grid"] = np.asarray(wavelength["grid"], dtype=np.float64)
+            if wavelength.get("method") is not None:
+                out["method"] = str(wavelength["method"])
+            if wavelength.get("step") is not None:
+                out["step"] = float(wavelength["step"])
+
+        return out
+
     def _generate_cache_key(self, select: dict, wavelength: dict,
                             parent_fingerprint: str | None = None) -> str:
         """
         Generate a unique hash fingerprint based on the normalized select,
         wavelength and (optionally) the parent grid fingerprint.
         """
-        # Normalize select
         norm_select = {}
         for k in sorted(select.keys()):
             val = select[k]
-            # Convert to list to ensure deterministic JSON serialization
-            if isinstance(val, (tuple, list, np.ndarray)):
-                norm_select[k] = np.asarray(val).tolist()
+            if isinstance(val, tuple):
+                norm_select[k] = {"range": _json_safe(val)}
+            elif isinstance(val, (list, np.ndarray)):
+                norm_select[k] = _json_safe(np.asarray(val).tolist())
             else:
-                norm_select[k] = val
+                norm_select[k] = _json_safe(val)
 
-        norm_wave = {}
-        for parm in wavelength:
-            value = wavelength[parm]
-            if parm == 'range':
-                norm_wave[parm] = list(value)
-            elif isinstance(value, np.ndarray):
-                norm_wave[parm] = np.asarray(value).tobytes()
-            else:
-                norm_wave[parm] = value
+        canon_wave = self._normalize_wavelength_dict(wavelength) if wavelength else {}
+        norm_wave = _json_safe(canon_wave)
 
         fingerprint = {
             "selection": norm_select,
@@ -151,17 +245,21 @@ class SpecModel:
         return hashlib.md5(fingerprint_str.encode('utf-8')).hexdigest()
 
     def _valid_wavelength(self, wavelength: dict | None = None):
-        if wavelength is None:
-            wave_range = (np.min(self.grid.wave), np.max(self.grid.wave))
-            flag_resample = False
-            method = 'custom'
-            new_wave = None
-            return wave_range, flag_resample, method, new_wave
+        canon = self._normalize_wavelength_dict(wavelength)
+        parent_min = float(np.min(self.grid.wave))
+        parent_max = float(np.max(self.grid.wave))
 
-        wave_range = wavelength.get("range")
-        method = wavelength.get("method")
-        step = wavelength.get("step")
-        grid = wavelength.get("grid")
+        if not canon:
+            wave_range = (parent_min, parent_max)
+            return wave_range, False, 'custom', None
+
+        wave_range = tuple(canon["range"]) if "range" in canon else None
+        method = canon.get("method")
+        step = canon.get("step")
+        grid = canon.get("grid")
+
+        tol_lo = parent_min - 1e-12 * max(1.0, abs(parent_min))
+        tol_hi = parent_max + 1e-12 * max(1.0, abs(parent_max))
 
         # grid cannot coexist with other wavelength-generation options
         if grid is not None:
@@ -170,35 +268,68 @@ class SpecModel:
             if method is not None or step is not None:
                 raise ValueError("'grid' cannot be used together with 'method' or 'step'.")
 
-            wave_range = (np.min(grid), np.max(grid))
-            flag_resample = True
-            return wave_range, flag_resample, method, grid
+            grid = np.asarray(grid, dtype=np.float64)
+            if grid.ndim != 1 or grid.size < 2:
+                raise ValueError("'grid' must be a 1D array with at least 2 wavelength points.")
+            if not np.all(np.isfinite(grid)) or np.any(np.diff(grid) <= 0):
+                raise ValueError("'grid' must be finite and strictly increasing.")
+            if grid[0] < tol_lo or grid[-1] > tol_hi:
+                raise WavelengthOutOfBoundsError(
+                    f"Requested wavelength grid [{grid[0]:g}, {grid[-1]:g}] extends outside "
+                    f"parent grid coverage [{parent_min:g}, {parent_max:g}]."
+                )
+
+            wave_range = (float(grid[0]), float(grid[-1]))
+            return wave_range, True, _detect_sampling(grid), grid
 
         # method and step must appear together
         if (method is None) != (step is None):
             raise ValueError("'method' and 'step' must be specified together.")
 
         if wave_range is None:
-            wave_range = (np.min(self.grid.wave), np.max(self.grid.wave))
-            
+            wave_range = (parent_min, parent_max)
+
         # validate method
         if method is None:
-            flag_resample = False
-            method = 'custom'
-            new_wave = None
-            return wave_range, flag_resample, method, new_wave
-        elif method == 'linear':
-            min_w, max_w = wave_range
-            new_wave = np.linspace(min_w, max_w, num=int((max_w - min_w) / step) + 1, endpoint=True)
-            flag_resample = True
-            return wave_range, flag_resample, method, new_wave
+            if wave_range[1] < parent_min or wave_range[0] > parent_max:
+                raise WavelengthOutOfBoundsError(
+                    f"Requested wavelength range {wave_range} does not overlap "
+                    f"parent grid coverage [{parent_min:g}, {parent_max:g}]."
+                )
+            return wave_range, False, 'custom', None
+
+        if not np.isfinite(step) or step <= 0:
+            raise ValueError(f"'step' must be a positive finite number, got {step}.")
+
+        min_w, max_w = wave_range
+        if min_w < tol_lo or max_w > tol_hi:
+            raise WavelengthOutOfBoundsError(
+                f"Requested resampling range [{min_w:g}, {max_w:g}] extends outside "
+                f"parent grid coverage [{parent_min:g}, {parent_max:g}]."
+            )
+
+        if method == 'linear':
+            n_pts = int((max_w - min_w) / step) + 1
+            if n_pts < 2:
+                raise ValueError(
+                    f"Resampling step {step} is too large for range [{min_w:g}, {max_w:g}]."
+                )
+            new_wave = np.linspace(min_w, max_w, num=n_pts, endpoint=True)
+            return wave_range, True, method, new_wave
         elif method == 'log':
-            min_w, max_w = wave_range
+            if min_w <= 0:
+                raise ValueError("Logarithmic wavelength resampling requires positive wavelengths.")
             log_min_w, log_max_w = np.log(min_w), np.log(max_w)
-            log_new_wave = np.linspace(log_min_w, log_max_w, num=int((log_max_w - log_min_w) / step) + 1, endpoint=True)
+            n_pts = int((log_max_w - log_min_w) / step) + 1
+            if n_pts < 2:
+                raise ValueError(
+                    f"Logarithmic resampling step {step} is too large for range [{min_w:g}, {max_w:g}]."
+                )
+            log_new_wave = np.linspace(log_min_w, log_max_w, num=n_pts, endpoint=True)
             new_wave = np.exp(log_new_wave)
-            flag_resample = True
-            return wave_range, flag_resample, method, new_wave
+            new_wave[0] = min_w
+            new_wave[-1] = max_w
+            return wave_range, True, method, new_wave
         else:
             raise ValueError(f"Unsupported resampling method '{method}'.")
 
@@ -395,14 +526,111 @@ class SpecModel:
         select = select or {}
         wavelength = wavelength or {}
 
+        # 1. Validate select & wavelength before touching cache or registry
+        select_values = {}
+        for param, val in select.items():
+            if param not in self.grid.axis_names:
+                raise ValueError(
+                    f"Parameter '{param}' is not available. "
+                    f"Available parameters: {list(self.grid.axis_names)}"
+                )
+            axis_arr = self.grid.axes[param]
+            if isinstance(val, (list, np.ndarray)):
+                req_pts = np.asarray(val, dtype=np.float64)
+                if req_pts.ndim != 1 or req_pts.size == 0:
+                    raise ValueError(
+                        f"Selection list for '{param}' must be a non-empty 1D sequence."
+                    )
+                matched = []
+                invalid_pts = []
+                for pt in req_pts:
+                    hits = axis_arr[np.isclose(axis_arr, pt, rtol=1e-9, atol=1e-9)]
+                    if hits.size == 0:
+                        invalid_pts.append(float(pt))
+                    else:
+                        matched.append(float(hits[0]))
+                if invalid_pts:
+                    raise ValueError(f"Grid points {invalid_pts} for '{param}' do not exist.")
+                select_values[param] = np.unique(matched)
+            elif isinstance(val, tuple):
+                if len(val) != 2:
+                    raise ValueError(f"Grid point range for '{param}' must be a tuple of (min, max).")
+                min_pt, max_pt = val
+                arg = (axis_arr >= min_pt) & (axis_arr <= max_pt)
+                select_value = axis_arr[arg]
+                if len(select_value) == 0:
+                    raise ValueError(
+                        f"Grid point range for {param} ({min_pt}, {max_pt}) "
+                        "does not match any existing grid points."
+                    )
+                select_values[param] = select_value
+            else:
+                raise ValueError(
+                    f"Invalid selection value for '{param}': {val}. "
+                    "Must be a tuple, list, or ndarray."
+                )
+
+        slice_indices = []
+        kept_axis_names = []
+        new_axes = {}
+        singleton_axes = {}
+        squeeze_axis_positions = []
+
+        for axis_pos, param in enumerate(self.grid.axis_names):
+            axis_vals = self.grid.axes[param]
+            if param in select_values:
+                val = select_values[param]
+                mask = np.any([np.isclose(axis_vals, v, rtol=1e-9, atol=1e-9) for v in val], axis=0)
+            else:
+                mask = np.ones_like(axis_vals, dtype=bool)
+            keep_idx = np.where(mask)[0]
+            slice_indices.append(keep_idx)
+            selected_vals = axis_vals[keep_idx]
+            if len(selected_vals) == 1:
+                singleton_axes[param] = float(selected_vals[0])
+                squeeze_axis_positions.append(axis_pos)
+            else:
+                kept_axis_names.append(param)
+                new_axes[param] = selected_vals
+
+        if not kept_axis_names:
+            raise ValueError(
+                "Selection leaves only a single point on every parameter axis; "
+                "a derived SpecGrid requires at least one axis with >= 2 grid points."
+            )
+
+        canon_wavelength = self._normalize_wavelength_dict(wavelength)
+        wave_range, flag_resample, method, new_wave = self._valid_wavelength(canon_wavelength)
+
+        wave_vals = self.grid.wave
+        if new_wave is not None:
+            # Bracket new_wave with 1 extra source pixel on each side for full bin-edge coverage
+            lo_idx = max(0, int(np.searchsorted(wave_vals, new_wave[0], side="right")) - 1)
+            hi_idx = min(len(wave_vals) - 1, int(np.searchsorted(wave_vals, new_wave[-1], side="left")))
+            lo_idx = max(0, lo_idx - 1)
+            hi_idx = min(len(wave_vals) - 1, hi_idx + 1)
+            wave_keep_idx = np.arange(lo_idx, hi_idx + 1)
+        else:
+            wave_mask = (wave_vals >= wave_range[0]) & (wave_vals <= wave_range[1])
+            wave_keep_idx = np.where(wave_mask)[0]
+            if wave_keep_idx.size == 0:
+                raise WavelengthOutOfBoundsError(
+                    f"Requested wavelength range {wave_range} does not overlap "
+                    f"parent grid coverage [{float(wave_vals[0]):g}, {float(wave_vals[-1]):g}]."
+                )
+
+        # 2. Compute deterministic cache key from resolved selection & canonical wavelength
         if cache_dir is None:
             active_cache_dir = Path(config.cache_PATH).expanduser()
         else:
             active_cache_dir = Path(cache_dir).expanduser()
-        
-        active_cache_dir.mkdir(parents=True, exist_ok=True)
+
+        resolved_select = {
+            k: [float(v) for v in sorted(select_values[k])]
+            for k in sorted(select_values.keys())
+        }
         parent_fingerprint = self._parent_fingerprint()
-        cache_hash = self._generate_cache_key(select, wavelength, parent_fingerprint)
+        cache_hash = self._generate_cache_key(resolved_select, canon_wavelength, parent_fingerprint)
         parent_id = self.grid.metadata.get('id')
         derived_model_id = f"{parent_id}_derived_{cache_hash}"
         cache_filename = f"{derived_model_id}.h5"
@@ -420,10 +648,9 @@ class SpecModel:
             derived_model = self.__class__.load(cache_filepath)
             if not reg.exists(derived_model_id):
                 reg.add_derived(
-                    model_id=derived_model_id, 
-                    parent_id=parent_id, 
+                    model_id=derived_model_id,
+                    parent_id=parent_id,
                     filename=cache_filename,
-                    # parameters={"select": select, "wavelength": wavelength}
                 )
                 reg.save()
             if alias:
@@ -434,54 +661,9 @@ class SpecModel:
                 reg.save()
             return derived_model
 
-        # check the select par
-        select_values = {}
-        for param, val in select.items():
-            if param not in self.grid.axis_names:
-                raise ValueError(
-                    f"Parameter '{param}' is not available. "
-                    f"Available parameters: {list(self.grid.axis_names)}"
-                )
-            if isinstance(val, (list, np.ndarray)):
-                valid_pts = set(self.grid.axes[param])
-                invalid_pts = set(np.asarray(val)) - valid_pts
-                if invalid_pts:
-                    raise ValueError(f"Grid points {invalid_pts} for '{param}' do not exist.")
-                select_values[param] = np.asarray(val)
-            elif isinstance(val, tuple):
-                if len(val) != 2:
-                    raise ValueError(f"Grid point range for '{param}' must be a tuple of (min, max).")
-                min_pt, max_pt = val
-                valid_pts = set(self.grid.axes[param])
-                arg = (self.grid.axes[param] >= min_pt) & (self.grid.axes[param] <= max_pt)
-                select_value = self.grid.axes[param][arg]
-                if len(select_value) == 0:
-                    raise ValueError(f"Grid point range for {param} ({min_pt}, {max_pt}) does not match any existing grid points.")
-                select_values[param] = select_value
-            else:
-                raise ValueError(f"Invalid selection value for '{param}': {val}. Must be a tuple, list, or ndarray.")
+        active_cache_dir.mkdir(parents=True, exist_ok=True)
 
-        wave_range, flag_resample, method, new_wave = self._valid_wavelength(wavelength)
-
-        slice_indices = []
-        new_axes = {}
-
-        for param in self.grid.axis_names:
-            axis_vals = self.grid.axes[param]
-            if param in select_values:
-                val = select_values[param]
-                mask = np.any([np.isclose(axis_vals, v) for v in val], axis=0)
-            else:
-                mask = np.ones_like(axis_vals, dtype=bool)
-            keep_idx = np.where(mask)[0]
-            slice_indices.append(keep_idx)
-            new_axes[param] = axis_vals[keep_idx]
-
-        wave_vals = self.grid.wave
-        wave_mask = (wave_vals >= wave_range[0]) & (wave_vals <= wave_range[1])
-        wave_keep_idx = np.where(wave_mask)[0]
-
-        # flux_slice_tuple = tuple(slice_indices + [wave_keep_idx])
+        # 3. Slice flux tensor, valid mask, and grid parameters
         global_indices = slice_indices + [wave_keep_idx]
         mask_slice_tuple = tuple(slice_indices)
 
@@ -492,19 +674,32 @@ class SpecModel:
             min_idx, max_idx = int(np.min(idx_array)), int(np.max(idx_array))
             bounding_box_slices.append(slice(min_idx, max_idx + 1))
             local_indices.append(idx_array - min_idx)
-                
+
         bounding_box_slices = tuple(bounding_box_slices)
 
         sub_flux_tensor = self.grid.flux_tensor[bounding_box_slices]
         cropped_flux = sub_flux_tensor[np.ix_(*local_indices)]
-        
+
         cropped_mask = self.grid.valid_mask[np.ix_(*mask_slice_tuple)]
         cropped_wave = wave_vals[wave_keep_idx]
         grid_pars = self.grid.grid_parameters
-        cropped_grid_pars = {param: grid_pars[param][np.ix_(*mask_slice_tuple)] for param in grid_pars}
+        cropped_grid_pars = {
+            param: grid_pars[param][np.ix_(*mask_slice_tuple)]
+            for param in grid_pars
+            if param not in singleton_axes
+        }
 
+        if squeeze_axis_positions:
+            sq = tuple(squeeze_axis_positions)
+            cropped_flux = np.squeeze(cropped_flux, axis=sq)
+            cropped_mask = np.squeeze(cropped_mask, axis=sq)
+            cropped_grid_pars = {
+                param: np.squeeze(arr, axis=sq)
+                for param, arr in cropped_grid_pars.items()
+            }
+
+        # 4. Optional flux-conserving resampling (pure NumPy, zero external deps)
         if new_wave is not None:
-            from spectool import pyrebin
             nflux_tensor = np.full(cropped_mask.shape + (len(new_wave),), np.nan, dtype=cropped_flux.dtype)
             iterator = np.ndindex(cropped_mask.shape)
             if progress:
@@ -515,34 +710,56 @@ class SpecModel:
                 )
             for idx in iterator:
                 if cropped_mask[idx]:
-                    flux64 = 10**(cropped_flux[idx].astype(np.float64))
-                    nflux64 = pyrebin.rebin_padvalue(cropped_wave, flux64, new_wave)
-                    lognflux = np.log10(nflux64).astype(cropped_flux.dtype)
-                    nflux_tensor[idx] = lognflux
+                    flux64 = 10.0 ** cropped_flux[idx].astype(np.float64)
+                    nflux64 = resample_spectrum(cropped_wave, flux64, new_wave)
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        lognflux = np.where(
+                            np.isfinite(nflux64) & (nflux64 > 0),
+                            np.log10(nflux64),
+                            np.nan,
+                        )
+                    nflux_tensor[idx] = lognflux.astype(cropped_flux.dtype)
+            cropped_mask = cropped_mask & np.all(np.isfinite(nflux_tensor), axis=-1)
         else:
             nflux_tensor = cropped_flux
 
-        new_metadata = self.grid.metadata.copy()
+        # 5. Update metadata accurately (deep copy so parent metadata is never mutated)
+        final_wave = cropped_wave if new_wave is None else new_wave
+        new_metadata = copy.deepcopy(self.grid.metadata)
         new_metadata['id'] = derived_model_id
         new_metadata['is_derived'] = True
         new_metadata['parent'] = parent_id
+        new_metadata['grid_hash'] = cache_hash
         if new_wave is not None:
             new_metadata['wave_sampling'] = method
-        
-        # 未重采样时保留裁剪后的原始波长网格（new_wave 为 None）
-        final_wave = cropped_wave if new_wave is None else new_wave
+        new_metadata['wave_range'] = [float(final_wave[0]), float(final_wave[-1])]
+        new_metadata['axes_range'] = {
+            name: [float(new_axes[name][0]), float(new_axes[name][-1])]
+            for name in kept_axis_names
+        }
+        new_metadata['n_nodes'] = int(cropped_mask.size)
+        new_metadata['n_valid'] = int(np.count_nonzero(cropped_mask))
+        if singleton_axes:
+            fixed = dict(new_metadata.get('fixed_parameters') or {})
+            fixed.update(singleton_axes)
+            new_metadata['fixed_parameters'] = fixed
+        new_metadata['derived_from'] = {
+            'parent': parent_id,
+            'selection': resolved_select,
+            'wavelength': _json_safe(canon_wavelength),
+        }
 
         # 实例化新的底层网格
         new_grid = SpecGrid(
             wave=final_wave,
             axes=new_axes,
-            axis_names=self.grid.axis_names,
+            axis_names=tuple(kept_axis_names),
             flux_tensor=nflux_tensor,
             valid_mask=cropped_mask,
             grid_parameters=cropped_grid_pars,
             metadata=new_metadata
         )
-        
+
         new_model = self.__class__(new_grid)
 
         logger.info(f"Caching derived grid to {cache_filepath}")
@@ -550,10 +767,9 @@ class SpecModel:
 
         if not reg.exists(derived_model_id):
             reg.add_derived(
-                model_id=derived_model_id, 
-                parent_id=parent_id, 
+                model_id=derived_model_id,
+                parent_id=parent_id,
                 filename=cache_filename,
-                # parameters={"select": select, "wavelength": wavelength}
             )
         else:
             # 应对 overwrite=True 强行覆盖的情况，确保状态为 available
