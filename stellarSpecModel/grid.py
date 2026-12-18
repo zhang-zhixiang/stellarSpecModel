@@ -81,6 +81,7 @@ class SpecGrid:
         self.flux_tensor = flux_tensor
 
         self._h5_file = h5_file
+        self._h5_pid = os.getpid() if h5_file is not None else None
         self._finalizer = (
             weakref.finalize(self, _close_h5_file, h5_file)
             if h5_file is not None
@@ -251,6 +252,29 @@ class SpecGrid:
         else:
             group.create_dataset(key, data=array)
 
+    @property
+    def is_lazy(self) -> bool:
+        """True if ``flux_tensor`` is backed by an HDF5 dataset rather than an in-memory array."""
+        return self._h5_file is not None or isinstance(self.flux_tensor, h5py.Dataset)
+
+    def load_into_memory(self) -> "SpecGrid":
+        """Materialize a lazy HDF5 ``flux_tensor`` into RAM and close the HDF5 handle.
+
+        No-op if the grid is already in memory.  After this call the grid is
+        picklable and safe for read-only Copy-on-Write sharing across forked
+        worker processes (e.g. ``emcee`` / ``multiprocessing.Pool``).
+        """
+        if isinstance(self.flux_tensor, h5py.Dataset):
+            if self._h5_pid is not None and self._h5_pid != os.getpid():
+                raise RuntimeError(
+                    "Cannot materialize a lazy-loaded SpecGrid in a forked child process "
+                    "(HDF5 handles are not fork-safe). Load with lazy=False or call "
+                    "load_into_memory() before creating the multiprocessing Pool."
+                )
+            self.flux_tensor = self.flux_tensor[:]
+        self.close()
+        return self
+
     def close(self):
         finalizer = getattr(self, '_finalizer', None)
         if finalizer is not None:
@@ -260,6 +284,7 @@ class SpecGrid:
         if h5_file is not None:
             _close_h5_file(h5_file)
             self._h5_file = None
+        self._h5_pid = None
 
     def __enter__(self):
         return self

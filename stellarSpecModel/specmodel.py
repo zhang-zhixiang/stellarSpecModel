@@ -342,6 +342,7 @@ class SpecModel:
         cache_dir: str | Path | None = None,
         overwrite: bool = False,
         progress: bool = False,
+        lazy: bool = False,
     ) -> "SpecModel":
         """
         Create a derived spectral model from the current model.
@@ -469,6 +470,12 @@ class SpecModel:
 
             If ``True``, the derived model will be regenerated and the
             existing cached file will be replaced.
+
+        lazy : bool, default=False
+            Controls whether a cached derived grid is opened lazily on cache
+            hit.  Defaults to ``False`` (loaded into RAM with the HDF5 handle
+            closed) so cache hits and fresh derivations behave identically and
+            are immediately safe for parallel MCMC (``fork`` COW / ``pickle``).
 
         Returns
         -------
@@ -645,7 +652,7 @@ class SpecModel:
 
         if cache_filepath.exists() and not overwrite:
             logger.info(f"Cache hit! Loading derived grid from {cache_filepath}")
-            derived_model = self.__class__.load(cache_filepath)
+            derived_model = self.__class__.load(cache_filepath, lazy=lazy)
             if not reg.exists(derived_model_id):
                 reg.add_derived(
                     model_id=derived_model_id,
@@ -814,6 +821,13 @@ class SpecModel:
         return cls(SpecGrid.from_archive(archive, save_dir=save_dir, **kwargs))
 
     def get_flux(self, **kwargs):
+        if self.grid._h5_file is not None and self.grid._h5_pid != os.getpid():
+            raise RuntimeError(
+                "Cannot read a lazy-loaded SpecModel across forked worker processes "
+                "(HDF5 handles are not fork-safe). Load with lazy=False or call "
+                "model.load_into_memory() before creating the multiprocessing Pool."
+            )
+
         missing_params = set(self.grid.axis_names) - set(kwargs.keys())
         if missing_params:
             raise ValueError(
@@ -877,6 +891,16 @@ class SpecModel:
             )
 
         return 10**interpolated_flux
+
+    @property
+    def is_lazy(self) -> bool:
+        """True if the underlying grid is still backed by an open/lazy HDF5 dataset."""
+        return self.grid.is_lazy
+
+    def load_into_memory(self) -> "SpecModel":
+        """Materialize a lazy-loaded grid into RAM and close its HDF5 handle."""
+        self.grid.load_into_memory()
+        return self
 
     def close(self):
         """Close the underlying HDF5 file handle if the grid was lazy-loaded."""

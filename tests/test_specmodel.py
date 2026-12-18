@@ -185,3 +185,74 @@ def test_derive_lazy_parent_with_hole_and_resample(
     finally:
         parent.grid.close()
 
+
+def test_derive_cache_hit_defaults_to_in_memory_and_picklable(
+    tiny_grid, isolated_registry, isolated_paths
+):
+    """Both cache miss and cache hit of derive() must default to lazy=False (picklable, no handle)."""
+    import pickle
+
+    model = SpecModel(tiny_grid)
+    d_miss = model.derive(select={"feh": [0.0]})
+    d_hit = model.derive(select={"feh": [0.0]})
+
+    assert not d_miss.is_lazy
+    assert not d_hit.is_lazy
+    assert d_hit.grid._h5_file is None
+
+    # Cache-hit derived model must pickle cleanly for multiprocessing
+    restored = pickle.loads(pickle.dumps(d_hit))
+    np.testing.assert_allclose(
+        restored.get_flux(teff=3500.0, logg=3.0),
+        d_miss.get_flux(teff=3500.0, logg=3.0),
+        rtol=1e-6,
+    )
+
+    # Explicit lazy=True on cache hit is still honored
+    with model.derive(select={"feh": [0.0]}, lazy=True) as d_lazy:
+        assert d_lazy.is_lazy
+        assert d_lazy.grid._h5_file is not None
+
+
+def test_load_into_memory_and_fork_safety_guard(tiny_grid, tmp_path, monkeypatch):
+    """load_into_memory closes HDF5 & enables pickling; lazy cross-fork reads fail fast."""
+    import os
+    import pickle
+
+    h5_path = tmp_path / "mcmc_grid.h5"
+    tiny_grid.to_hdf5(h5_path)
+
+    lazy_model = SpecModel.load(h5_path, lazy=True)
+    try:
+        assert lazy_model.is_lazy
+        h5_handle = lazy_model.grid._h5_file
+        assert h5_handle is not None and h5_handle.id.valid
+        expected = lazy_model.get_flux(teff=4000.0, logg=4.0, feh=0.0)
+
+        # Simulate forked child PID: lazy reads & lazy materialization must fail fast
+        fake_child_pid = os.getpid() + 99999
+        monkeypatch.setattr(os, "getpid", lambda: fake_child_pid)
+        with pytest.raises(RuntimeError, match="not fork-safe"):
+            lazy_model.get_flux(teff=4000.0, logg=4.0, feh=0.0)
+        with pytest.raises(RuntimeError, match="not fork-safe"):
+            lazy_model.load_into_memory()
+        monkeypatch.undo()
+
+        # In parent PID, load_into_memory() materializes tensor, closes HDF5, and enables pickle & fork
+        lazy_model.load_into_memory()
+        assert not lazy_model.is_lazy
+        assert not h5_handle.id.valid
+        assert lazy_model.grid._h5_file is None
+
+        # Even under a simulated forked child PID, in-memory model reads cleanly
+        monkeypatch.setattr(os, "getpid", lambda: fake_child_pid)
+        np.testing.assert_allclose(
+            lazy_model.get_flux(teff=4000.0, logg=4.0, feh=0.0), expected, rtol=1e-6
+        )
+        restored = pickle.loads(pickle.dumps(lazy_model))
+        np.testing.assert_allclose(
+            restored.get_flux(teff=4000.0, logg=4.0, feh=0.0), expected, rtol=1e-6
+        )
+    finally:
+        lazy_model.close()
+
