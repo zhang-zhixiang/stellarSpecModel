@@ -50,7 +50,8 @@ _RESOLUTIONS: dict[int, str] = {
 }
 
 _NAME_RE = re.compile(
-    r"^(n?lte)(\d{5})-([0-9.]+)-([+-]?[0-9.]+)\.PHOENIX-ACES-AGSS-COND-2011-HiRes\.fits$"
+    r"^(n?lte)(\d{5})-([0-9.]+)([+-][0-9.]+)(?:\.Alpha=([+-][0-9.]+))?"
+    r"\.PHOENIX-ACES-AGSS-COND-2011-[^/]+\.fits$"
 )
 _HREF_RE = re.compile(r'href="([^"]+HiRes\.fits)"')
 _ZIP_LINE_RE = re.compile(
@@ -294,16 +295,23 @@ class PhoenixSource:
             html = fetched.get(cache_file)
             if html is None:
                 continue
-            for fname in _HREF_RE.findall(html):
+            for raw_href in _HREF_RE.findall(html):
+                fname = urllib.parse.unquote(raw_href)
                 match = _NAME_RE.match(fname)
                 if match is None:
                     continue
-                prefix, teff_s, logg_s, feh_s = match.groups()
+                prefix, teff_s, logg_s, feh_s, alpha_s = match.groups()
+                feh_val = float(feh_s)
+                if feh_val == 0.0:
+                    feh_val = 0.0
+                alpha_val = float(alpha_s) if alpha_s is not None else float(alpha)
+                if alpha_val == 0.0:
+                    alpha_val = 0.0
                 params = {
                     "teff": float(teff_s),
                     "logg": float(logg_s),
-                    "mh": float(feh_s),
-                    "alpha": float(alpha),
+                    "mh": feh_val,
+                    "alpha": alpha_val,
                 }
                 if not params_match(params, filters):
                     continue
@@ -311,7 +319,7 @@ class PhoenixSource:
                 items.append(
                     TaskItem(
                         task_id=rel,
-                        url=f"{_BASE}/{urllib.parse.quote(subdir, safe='')}/{fname}",
+                        url=f"{_BASE}/{urllib.parse.quote(subdir, safe='')}/{raw_href}",
                         filename=rel,
                         params=params,
                         resolution=resolution,
@@ -396,18 +404,24 @@ class PhoenixSource:
     ) -> list[tuple[str, dict[str, float]]]:
         """Select matching FITS members from a PHOENIX MedRes zip central directory."""
         filters = filters or {}
-        alpha_val = float(item.extra.get("alpha", item.params.get("alpha", 0.0)))
+        default_alpha = float(item.extra.get("alpha", item.params.get("alpha", 0.0)))
         selected: dict[tuple, tuple[str, str, dict[str, float]]] = {}
         for member in zf.namelist():
             base = member.rsplit("/", 1)[-1]
             match = _NAME_RE.match(base)
             if match is None:
                 continue
-            prefix, teff_s, logg_s, feh_s = match.groups()
+            prefix, teff_s, logg_s, feh_s, alpha_s = match.groups()
+            feh_val = float(feh_s)
+            if feh_val == 0.0:
+                feh_val = 0.0
+            alpha_val = float(alpha_s) if alpha_s is not None else default_alpha
+            if alpha_val == 0.0:
+                alpha_val = 0.0
             params = {
                 "teff": float(teff_s),
                 "logg": float(logg_s),
-                "mh": float(feh_s),
+                "mh": feh_val,
                 "alpha": alpha_val,
             }
             if filters and not params_match(params, filters):

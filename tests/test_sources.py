@@ -121,6 +121,78 @@ def test_phoenix_list_and_unit_conversion(tmp_path):
     assert src.meta.wave_frame == "vacuum"
 
 
+def test_phoenix_signed_metallicity_and_alpha_parsing(tmp_path):
+    """Negative/positive [Fe/H] signs, URL-encoded %2B, and .Alpha= suffixes must parse accurately."""
+    from stellarSpecModel.download.sources.phoenix import _BASE
+
+    src = PhoenixSource()
+
+    # 1. All 9 metallicities inside MedRes .zip (including -4.0..-0.0, +0.5, +1.0, and .Alpha=+0.20)
+    expected_mhs = [-4.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0]
+    zip_path = tmp_path / "all_z.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        for mh in expected_mhs:
+            sign_tok = "-0.0" if mh == 0.0 else f"{mh:+.1f}"
+            zf.writestr(
+                f"lte05500-4.50{sign_tok}.PHOENIX-ACES-AGSS-COND-2011-HiRes.fits",
+                b"placeholder",
+            )
+        zf.writestr(
+            "lte05500-4.50-1.0.Alpha=+0.20.PHOENIX-ACES-AGSS-COND-2011-HiRes.fits",
+            b"placeholder",
+        )
+
+    item = TaskItem(
+        task_id="R10000/all_z.zip",
+        url="",
+        filename="R10000/all_z.zip",
+        params={},
+        resolution="R10000",
+        extra={"alpha": "0.0"},
+    )
+    params_list, _ = src.inspect_file(
+        zip_path,
+        item,
+        None,
+        filters={"mh": (-4.0, 1.0), "alpha": (0.0, 0.0)},
+        need_wave=False,
+    )
+    assert sorted(p["mh"] for p in params_list) == expected_mhs
+    assert all(p["alpha"] == 0.0 for p in params_list)
+
+    # Alpha=+0.20 member must also be parsed and selectable
+    alpha_params, _ = src.inspect_file(
+        zip_path,
+        item,
+        None,
+        filters={"mh": (-1.0, -1.0), "alpha": (0.2, 0.2)},
+        need_wave=False,
+    )
+    assert alpha_params == [{"teff": 5500.0, "logg": 4.5, "mh": -1.0, "alpha": 0.2}]
+
+    # 2. HiRes HTML directory listing with URL-encoded %2B and Alpha=%2B0.20
+    fetcher = _StubFetcher(
+        {
+            f"{_BASE}/Z-1.0/": '<a href="lte05500-4.50-1.0.PHOENIX-ACES-AGSS-COND-2011-HiRes.fits">x</a>',
+            f"{_BASE}/Z%2B0.5/": '<a href="lte05500-4.50%2B0.5.PHOENIX-ACES-AGSS-COND-2011-HiRes.fits">x</a>',
+            f"{_BASE}/Z-1.0.Alpha%3D%2B0.20/": (
+                '<a href="lte05500-4.50-1.0.Alpha%3D%2B0.20.PHOENIX-ACES-AGSS-COND-2011-HiRes.fits">x</a>'
+            ),
+        }
+    )
+    hi_items = src.list_items(
+        {"teff": (5000, 6000), "logg": (4.0, 5.0), "mh": (-1.0, 0.5), "alpha": (0.0, 0.2)},
+        "HiRes",
+        fetcher,
+        tmp_path / "meta_hi",
+    )
+    found = {(it.params["mh"], it.params["alpha"]) for it in hi_items}
+    assert found == {(-1.0, 0.0), (0.5, 0.0), (-1.0, 0.2)}
+    pos_item = next(it for it in hi_items if it.params["mh"] == 0.5)
+    assert "%2B0.5" in pos_item.url
+    assert "+0.5" in pos_item.filename
+
+
 def test_phoenix_medres_r10000_and_a1_zip(tmp_path):
     from stellarSpecModel.download.sources.phoenix import _MEDRES_DIRS
 
