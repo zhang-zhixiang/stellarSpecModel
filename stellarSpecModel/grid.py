@@ -248,31 +248,50 @@ class SpecGrid:
         self.close()
 
     # ------------------------------------------------------------------
-    # archive integration (network code lives in ``stellarSpecModel.archive``)
+    # download integration (network code lives in ``stellarSpecModel.download``)
     # ------------------------------------------------------------------
     @classmethod
-    def from_archive(cls, archive, **kwargs):
-        """Build (or load) a grid directly from a public spectral archive.
+    def from_download(cls, source, save_dir, **kwargs):
+        """Download, build, and load a grid from a supported spectral source.
 
-        This is a thin convenience wrapper; all network access is implemented
-        in :mod:`stellarSpecModel.archive` and imported lazily so that the
-        core interpolation modules stay completely offline.
+        Thin convenience wrapper over :func:`stellarSpecModel.download.download_grid`
+        that imports network code lazily so core interpolation stays offline.
         """
-        from .archive.api import from_archive as _from_archive
-        return _from_archive(archive, grid_cls=cls, **kwargs)
+        from .download import download_grid
+
+        kwargs = dict(kwargs)
+        kwargs.setdefault("build_hdf5", True)
+        summary = download_grid(source, save_dir, **kwargs)
+        if summary.hdf5_path is None:
+            raise RuntimeError(
+                f"Download for {source!r} did not produce an HDF5 file "
+                f"(done={summary.done}, failed={summary.failed}, interrupted={summary.interrupted})"
+            )
+        return cls.from_hdf5(summary.hdf5_path, lazy=False)
 
     @classmethod
-    def list_archives(cls):
-        from .archive.registry import list_archives as _list
+    def from_archive(cls, archive, save_dir=None, **kwargs):
+        """Backward-compatible wrapper forwarding to :meth:`from_download`."""
+        from . import config
+
+        target_dir = save_dir or (Path(config.archive_PATH).expanduser() / str(archive))
+        return cls.from_download(archive, target_dir, **kwargs)
+
+    @classmethod
+    def list_sources(cls):
+        from .download import list_sources as _list
         return _list()
 
     @classmethod
-    def describe_archive(cls, archive):
-        from .archive.registry import describe_archive as _describe
-        return _describe(archive)
+    def describe_source(cls, source):
+        from .download import describe_source as _describe
+        return _describe(source)
+
+    list_archives = list_sources
+    describe_archive = describe_source
 
     # ------------------------------------------------------------------
-    # properties
+    # properties (including defensive physical-unit & wave-frame accessors)
     # ------------------------------------------------------------------
     @property
     def shape(self):
@@ -289,6 +308,25 @@ class SpecGrid:
     @property
     def format_version(self):
         return int(self.metadata.get('format_version', 1))
+
+    @property
+    def flux_units(self) -> str:
+        return str(self.metadata.get('flux_units', 'erg/s/cm2/AA'))
+
+    @property
+    def wavelength_units(self) -> str:
+        return str(self.metadata.get('wavelength_units', 'Angstrom'))
+
+    @property
+    def wave_frame(self) -> str:
+        return str(self.metadata.get('wave_frame', self.metadata.get('wave_medium', 'unknown')))
+
+    @property
+    def wave_air_threshold_aa(self) -> float | None:
+        val = self.metadata.get('wave_air_threshold_aa')
+        if val is None or val == 'None':
+            return None
+        return float(val)
 
     def __repr__(self):
         return (f"SpecGrid(shape={tuple(self.shape)}, n_wave={self.n_wave}, "

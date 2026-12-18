@@ -13,7 +13,14 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-modelRegistry = registry.get_registry()
+modelRegistry = None
+
+
+def _get_registry():
+    global modelRegistry
+    if modelRegistry is None:
+        modelRegistry = registry.get_registry()
+    return modelRegistry
 
 
 class SpecModel:
@@ -33,15 +40,16 @@ class SpecModel:
         :return: 包含模型信息的字典列表。
         """
         # 每次列出前，刷新一下底层物理文件的真实存在状态
-        modelRegistry.refresh_status()
+        reg = _get_registry()
+        reg.refresh_status()
         
         if kind:
             valid_kinds = ["official", "local", "derived", "alias", "archive"]
             if kind not in valid_kinds:
                 raise ValueError(f"Invalid kind '{kind}'. Must be one of {valid_kinds}")
-            models = [m for m in modelRegistry.list_all_models() if m.get("kind") == kind]
+            models = [m for m in reg.list_all_models() if m.get("kind") == kind]
         else:
-            models = modelRegistry.list_all_models()
+            models = reg.list_all_models()
 
         # 为了方便用户在终端/Notebook查看，直接打印一张漂亮的简表
         if not models:
@@ -67,14 +75,15 @@ class SpecModel:
         会自动穿透 alias 别名，寻找真实的物理文件。
         """
         # 1. 检查注册表中是否存在该 ID
-        if not modelRegistry.exists(model_id):
+        reg = _get_registry()
+        if not reg.exists(model_id):
             raise KeyError(
                 f"Model '{model_id}' not found in registry. "
                 "Use SpecModel.list_models() to see available models."
             )
             
         # 2. 检查状态
-        record = modelRegistry.get(model_id)
+        record = reg.get(model_id)
         if record.get("status") == "remote":
             raise RuntimeError(
                 f"Model '{model_id}' is marked as 'remote'. "
@@ -86,7 +95,7 @@ class SpecModel:
             )
             
         # 3. 通过 Registry 获取绝对物理路径 (底层会自动处理 alias 的递归透传)
-        absolute_path = modelRegistry.get_absolute_path(model_id)
+        absolute_path = reg.get_absolute_path(model_id)
         
         if absolute_path is None or not absolute_path.exists():
             raise FileNotFoundError(f"Resolved path for model '{model_id}' does not exist: {absolute_path}")
@@ -399,8 +408,9 @@ class SpecModel:
         cache_filename = f"{derived_model_id}.h5"
         cache_filepath = active_cache_dir / cache_filename
 
+        reg = _get_registry()
         if alias:
-            if modelRegistry.exists(alias) and not overwrite:
+            if reg.exists(alias) and not overwrite:
                 raise AliasAlreadyExistsError(
                     f"Alias '{alias}' already exists in registry. Pass overwrite=True to overwrite."
                 )
@@ -408,20 +418,20 @@ class SpecModel:
         if cache_filepath.exists() and not overwrite:
             logger.info(f"Cache hit! Loading derived grid from {cache_filepath}")
             derived_model = self.__class__.load(cache_filepath)
-            if not modelRegistry.exists(derived_model_id):
-                modelRegistry.add_derived(
+            if not reg.exists(derived_model_id):
+                reg.add_derived(
                     model_id=derived_model_id, 
                     parent_id=parent_id, 
                     filename=cache_filename,
                     # parameters={"select": select, "wavelength": wavelength}
                 )
-                modelRegistry.save()
+                reg.save()
             if alias:
-                if modelRegistry.exists(alias):
-                    modelRegistry.update(alias, {"target": derived_model_id})
+                if reg.exists(alias):
+                    reg.update(alias, {"target": derived_model_id})
                 else:
-                    modelRegistry.add_alias(alias, derived_model_id)
-                modelRegistry.save()
+                    reg.add_alias(alias, derived_model_id)
+                reg.save()
             return derived_model
 
         # check the select par
@@ -538,8 +548,8 @@ class SpecModel:
         logger.info(f"Caching derived grid to {cache_filepath}")
         new_model.grid.to_hdf5(cache_filepath)
 
-        if not modelRegistry.exists(derived_model_id):
-            modelRegistry.add_derived(
+        if not reg.exists(derived_model_id):
+            reg.add_derived(
                 model_id=derived_model_id, 
                 parent_id=parent_id, 
                 filename=cache_filename,
@@ -547,15 +557,15 @@ class SpecModel:
             )
         else:
             # 应对 overwrite=True 强行覆盖的情况，确保状态为 available
-            modelRegistry.update(derived_model_id, {"status": "available"})
+            reg.update(derived_model_id, {"status": "available"})
 
         if alias:
-            if modelRegistry.exists(alias):
-                modelRegistry.update(alias, {"target": derived_model_id})
+            if reg.exists(alias):
+                reg.update(alias, {"target": derived_model_id})
             else:
-                modelRegistry.add_alias(alias, derived_model_id)
+                reg.add_alias(alias, derived_model_id)
 
-        modelRegistry.save()
+        reg.save()
 
         return new_model
 
@@ -578,9 +588,14 @@ class SpecModel:
         return hashlib.md5('|'.join(parts).encode('utf-8')).hexdigest()
 
     @classmethod
-    def from_archive(cls, archive, **kwargs):
-        """Build/load an archive grid and wrap it in a :class:`SpecModel`."""
-        return cls(SpecGrid.from_archive(archive, **kwargs))
+    def from_download(cls, source, save_dir, **kwargs):
+        """Download, build, and wrap a spectral grid in a :class:`SpecModel`."""
+        return cls(SpecGrid.from_download(source, save_dir, **kwargs))
+
+    @classmethod
+    def from_archive(cls, archive, save_dir=None, **kwargs):
+        """Backward-compatible wrapper forwarding to :meth:`from_download`."""
+        return cls(SpecGrid.from_archive(archive, save_dir=save_dir, **kwargs))
 
     def get_flux(self, **kwargs):
         missing_params = set(self.grid.axis_names) - set(kwargs.keys())
@@ -642,3 +657,19 @@ class SpecModel:
     @property
     def wave(self):
         return self.grid.wave
+
+    @property
+    def flux_units(self) -> str:
+        return self.grid.flux_units
+
+    @property
+    def wavelength_units(self) -> str:
+        return self.grid.wavelength_units
+
+    @property
+    def wave_frame(self) -> str:
+        return self.grid.wave_frame
+
+    @property
+    def wave_air_threshold_aa(self) -> float | None:
+        return self.grid.wave_air_threshold_aa

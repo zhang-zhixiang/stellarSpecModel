@@ -1,39 +1,54 @@
-"""Assemble a list of parsed spectra into a :class:`SpecGrid`."""
+"""Assemble a list of spectra into a :class:`SpecGrid`."""
 
 from __future__ import annotations
 
-from typing import Callable
+from dataclasses import dataclass, field
+from typing import Callable, Mapping
 
 import numpy as np
 
 from .. import config
-from ..grid import SpecGrid
 from ..excepts import GridBuildError, SelectionError
-from ..archive.base import CANONICAL_AXES, ArchiveSpec, RawSpectrum, Selection
+from ..grid import SpecGrid
 from .resample import resample_spectrum
 from .wave import WaveSpec, crop_wave
 
-PREPROCESS_VERSION = "1"
-
+PREPROCESS_VERSION = "2"
+CANONICAL_AXES = ("teff", "logg", "feh")
 _LOG_EPS = np.finfo(np.float64).tiny
 
 
+@dataclass
+class RawSpectrum:
+    """A single spectrum in canonical linear surface-flux units (``erg/s/cm2/AA``)."""
+
+    wave: np.ndarray
+    flux: np.ndarray
+    params: Mapping[str, float]
+    flux_units: str = "erg/s/cm2/AA"
+    wavelength_units: str = "Angstrom"
+    flux_kind: str = "surface"
+    wave_frame: str = "vacuum"
+    meta: Mapping[str, str] = field(default_factory=dict)
+
+    def validate(self) -> None:
+        wave = np.asarray(self.wave, dtype=np.float64)
+        flux = np.asarray(self.flux, dtype=np.float64)
+        if wave.ndim != 1 or flux.ndim != 1 or wave.size != flux.size:
+            raise ValueError("wave and flux must be 1D arrays of the same length")
+        if wave.size < 2:
+            raise ValueError("spectrum needs at least two wavelength points")
+        if not np.all(np.isfinite(wave)):
+            raise ValueError("non-finite wavelength values")
+        if np.any(np.diff(wave) <= 0):
+            raise ValueError("wavelength array must be strictly increasing")
+
+
 class GridBuilder:
-    """Collect spectra, then build a dense (axes..., n_wave) log10-flux cube.
-
-    The builder is deliberately simple and explicit:
-
-    * all spectra are resampled onto one common wavelength grid;
-    * invalid / non-positive fluxes are floored (or masked, see ``zero_policy``);
-    * missing parameter combinations become ``NaN`` and ``valid_mask=False``;
-    * only one value per *fixed* parameter (alpha, carbon, ...) is supported
-      in v1 (multi-value "families" are a v2 feature).
-    """
+    """Collect spectra in memory and build a dense ``(axes..., n_wave)`` log10-flux cube."""
 
     def __init__(
         self,
-        spec: ArchiveSpec,
-        selection: Selection,
         *,
         wave_spec: WaveSpec | None = None,
         wave_range: tuple[float, float] | None = None,
@@ -43,11 +58,10 @@ class GridBuilder:
         max_bytes: int | None = None,
         progress: Callable[[int, int | None], None] | None = None,
         expected_total: int | None = None,
+        metadata: Mapping[str, object] | None = None,
     ):
         if zero_policy not in ("floor", "nan"):
             raise ValueError("zero_policy must be 'floor' or 'nan'")
-        self.spec = spec
-        self.selection = selection
         self.wave_spec = wave_spec
         self.wave_range = wave_range
         self.native_wave = None if native_wave is None else np.asarray(native_wave, dtype=float)
@@ -56,12 +70,13 @@ class GridBuilder:
         self.max_bytes = int(max_bytes or config.GRID_BUILD_MAX_BYTES)
         self.progress = progress
         self.expected_total = expected_total
+        self.extra_metadata = dict(metadata or {})
 
-        self._rows: list[tuple[dict, np.ndarray]] = []
+        self._rows: list[tuple[dict[str, float], np.ndarray]] = []
         self._target_wave: np.ndarray | None = None
+        self._wave_frame: str | None = None
         self._n_zero = 0
 
-    # ------------------------------------------------------------------
     @property
     def target_wave(self) -> np.ndarray | None:
         return self._target_wave
@@ -74,6 +89,8 @@ class GridBuilder:
         spectrum.validate()
         wave = np.asarray(spectrum.wave, dtype=np.float64)
         flux = np.asarray(spectrum.flux, dtype=np.float64)
+        if self._wave_frame is None:
+            self._wave_frame = spectrum.wave_frame
 
         if self.wave_range is not None:
             mask = (wave >= self.wave_range[0]) & (wave <= self.wave_range[1])
@@ -102,7 +119,10 @@ class GridBuilder:
                 log_flux = np.log10(flux)
 
         log_flux = np.asarray(log_flux, dtype=self.dtype)
-        params = {str(k): float(v) for k, v in spectrum.params.items()}
+        params = {
+            ("feh" if str(k) == "mh" else str(k)): float(v)
+            for k, v in spectrum.params.items()
+        }
         self._rows.append((params, log_flux))
 
         if self.progress is not None:
@@ -113,32 +133,29 @@ class GridBuilder:
             raise GridBuildError(
                 f"Building this grid would need about "
                 f"{estimated / 1024 ** 3:.2f} GiB, above the configured limit "
-                f"({self.max_bytes / 1024 ** 3:.2f} GiB). Narrow the selection, "
-                f"or use a coarser wavelength resampling."
+                f"({self.max_bytes / 1024 ** 3:.2f} GiB)."
             )
 
     def _initialise_target(self, first_wave: np.ndarray) -> np.ndarray:
         if self.wave_spec is None or self.wave_spec.kind == "native":
             if self.native_wave is not None:
                 target = crop_wave(self.native_wave, self.wave_range)
-                # keep only the part covered by the first spectrum
                 mask = (target >= first_wave[0]) & (target <= first_wave[-1])
                 target = target[mask]
                 if target.size >= 2:
                     return target
             return crop_wave(first_wave, self.wave_range)
 
-        bounds = self.wave_range or self.spec.coverage or (first_wave[0], first_wave[-1])
+        bounds = self.wave_range or (float(first_wave[0]), float(first_wave[-1]))
         low = max(float(bounds[0]), float(first_wave[0]))
         high = min(float(bounds[1]), float(first_wave[-1]))
         if high <= low:
             raise SelectionError(
                 f"requested wavelength range {bounds} does not overlap the "
-                f"archive coverage [{first_wave[0]:g}, {first_wave[-1]:g}]"
+                f"spectrum coverage [{first_wave[0]:g}, {first_wave[-1]:g}]"
             )
         return self.wave_spec.build(native=self.native_wave, default_range=(low, high))
 
-    # ------------------------------------------------------------------
     def build(self) -> SpecGrid:
         if not self._rows:
             raise GridBuildError("no spectra were collected")
@@ -173,44 +190,26 @@ class GridBuilder:
                 grid_parameters[name][index] = params[name]
 
         valid_mask = np.all(np.isfinite(tensor), axis=-1)
-
-        fixed = {}
-        for name in self.spec.fixed_axes:
-            values = {round(row[0].get(name, np.nan), 6) for row in self._rows}
-            if len(values) == 1:
-                fixed[name] = float(next(iter(values)))
-            elif values:
-                raise GridBuildError(
-                    f"fixed parameter {name!r} takes multiple values {sorted(values)}; "
-                    f"multi-value grid families are not supported in v1"
-                )
-        fixed.update(singleton)
+        wave_frame = self._wave_frame or "vacuum"
 
         metadata = {
             "kind": "archive",
-            "archive": self.spec.name,
-            "archive_release": self.spec.release,
-            "homepage": self.spec.homepage,
-            "doi": self.spec.doi or "",
-            "license": self.spec.license,
-            "citations": list(self.spec.citations),
-            "reference": self.spec.citations[0] if self.spec.citations else "",
-            "abundance_scale": self.spec.abundance_scale,
             "flux_scale": "log10",
-            "flux_units": self.spec.flux_units,
-            "flux_kind": self.spec.flux_kind,
+            "flux_units": "erg/s/cm2/AA",
+            "flux_kind": "surface",
             "wavelength_units": "Angstrom",
-            "wave_medium": self.spec.wave_medium,
+            "wave_medium": wave_frame,
+            "wave_frame": wave_frame,
             "wave_sampling": _detect_sampling(self._target_wave),
             "storage": "dense",
-            "fixed_parameters": fixed,
-            "selection": self.selection.as_dict(),
+            "fixed_parameters": singleton,
             "preprocessing_version": PREPROCESS_VERSION,
             "n_nodes": int(np.prod(shape)),
             "n_valid": int(valid_mask.sum()),
             "n_zero_floored": int(self._n_zero),
             "is_derived": False,
         }
+        metadata.update(self.extra_metadata)
 
         return SpecGrid(
             wave=self._target_wave,
@@ -222,31 +221,27 @@ class GridBuilder:
             metadata=metadata,
         )
 
-    # ------------------------------------------------------------------
-    def _axis_names(self) -> tuple[tuple[str, ...], dict]:
-        candidates = [name for name in CANONICAL_AXES
-                      if all(name in row[0] for row in self._rows)]
-        if not candidates:
-            candidates = [name for name in self.spec.axes
-                          if all(name in row[0] for row in self._rows)]
-        if not candidates:
-            raise GridBuildError(
-                "none of the canonical axes (teff, logg, feh) are present in the spectra"
-            )
+    def _axis_names(self) -> tuple[tuple[str, ...], dict[str, float]]:
+        ordered = [k for k in CANONICAL_AXES if all(k in row[0] for row in self._rows)]
+        for k in sorted(self._rows[0][0].keys()):
+            if k not in ordered and all(k in row[0] for row in self._rows):
+                ordered.append(k)
+        if not ordered:
+            raise GridBuildError("no common parameter axes found across spectra")
 
         names = []
-        singleton = {}
-        for name in candidates:
-            values = np.unique(np.round(
-                np.array([row[0][name] for row in self._rows], dtype=np.float64), 6))
+        singleton: dict[str, float] = {}
+        for name in ordered:
+            values = np.unique(
+                np.round(np.array([row[0][name] for row in self._rows], dtype=np.float64), 6)
+            )
             if values.size >= 2:
                 names.append(name)
             elif values.size == 1:
                 singleton[name] = float(values[0])
         if not names:
             raise GridBuildError(
-                "the selection contains only one value on every axis; "
-                "widen at least one parameter range to form a grid"
+                "every axis contains only one unique value; widen at least one range"
             )
         return tuple(names), singleton
 

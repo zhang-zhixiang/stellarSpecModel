@@ -38,7 +38,7 @@ _LAZY_MODULES = {
     'registry': '.registry',
     'phot_util': '.phot_util',
     'excepts': '.excepts',
-    'archive': '.archive',
+    'download': '.download',
     'preprocess': '.preprocess',
 }
 
