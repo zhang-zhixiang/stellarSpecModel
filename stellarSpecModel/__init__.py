@@ -6,9 +6,42 @@ without optional dependencies (``pyphot``, ``tables``, ``extinction``, ...) or
 network access.
 """
 
+import sys
+import types
+
 from . import config  # noqa: F401  (light-weight, always available)
 
 __version__ = '1.1.0'
+
+
+def _install_legacy_specgrid_shim():
+    """Keep ``from stellarSpecModel.SpecGrid import SpecGrid`` working without
+    letting a submodule named ``SpecGrid`` shadow ``stellarSpecModel.SpecGrid``
+    (the class) on the package namespace.
+    """
+    mod_name = f'{__name__}.SpecGrid'
+    if mod_name in sys.modules:
+        return
+    shim = types.ModuleType(mod_name)
+    shim.__doc__ = (
+        "Backward-compatible import path for :class:`stellarSpecModel.grid.SpecGrid`."
+    )
+    shim.__package__ = __name__
+    shim.__all__ = ['SpecGrid']
+
+    def _shim_getattr(attr):
+        if attr == 'SpecGrid':
+            import importlib
+            cls = importlib.import_module('.grid', __name__).SpecGrid
+            setattr(shim, 'SpecGrid', cls)
+            return cls
+        raise AttributeError(f"module {mod_name!r} has no attribute {attr!r}")
+
+    shim.__getattr__ = _shim_getattr  # type: ignore[attr-defined]
+    sys.modules[mod_name] = shim
+
+
+_install_legacy_specgrid_shim()
 
 _LAZY_CLASSES = {
     'StellarSpecModel': ('.stellarSpecModel', 'StellarSpecModel'),

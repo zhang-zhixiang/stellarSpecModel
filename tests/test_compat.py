@@ -25,8 +25,32 @@ def test_legacy_names_are_lazy_attributes():
     import stellarSpecModel
     assert stellarSpecModel.__version__
     assert stellarSpecModel.SpecModel.__name__ == 'SpecModel'
-    from stellarSpecModel.SpecGrid import SpecGrid
+    from stellarSpecModel.SpecGrid import SpecGrid as LegacySpecGrid
+    from stellarSpecModel import SpecGrid
+    assert SpecGrid is LegacySpecGrid
+    assert isinstance(SpecGrid, type)
     assert SpecGrid.__name__ == 'SpecGrid'
+
+
+def test_specgrid_import_order_never_shadows_class():
+    """Both import orders must always resolve stellarSpecModel.SpecGrid to the class."""
+    code_legacy_first = (
+        "import sys; import stellarSpecModel;"
+        "assert 'stellarSpecModel.grid' not in sys.modules;"
+        "from stellarSpecModel.SpecGrid import SpecGrid as Legacy;"
+        "from stellarSpecModel import SpecGrid as Top;"
+        "assert isinstance(Top, type) and Top is Legacy and stellarSpecModel.SpecGrid is Top"
+    )
+    subprocess.run([sys.executable, '-c', code_legacy_first], cwd=ROOT, check=True)
+
+    code_top_first = (
+        "from stellarSpecModel import SpecGrid as Top1;"
+        "from stellarSpecModel.SpecGrid import SpecGrid as Legacy;"
+        "from stellarSpecModel import SpecGrid as Top2;"
+        "import stellarSpecModel;"
+        "assert isinstance(Top1, type) and Top1 is Legacy is Top2 is stellarSpecModel.SpecGrid"
+    )
+    subprocess.run([sys.executable, '-c', code_top_first], cwd=ROOT, check=True)
 
 
 def test_specgrid_shape_and_validation(tiny_grid):
