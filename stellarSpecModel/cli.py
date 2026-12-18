@@ -7,15 +7,18 @@ import json
 import sys
 from pathlib import Path
 
+from . import config
 from .download import (
     TaskQueue,
     build_grid,
+    default_save_dir,
     describe_source,
     download_grid,
     export_aria2,
+    get_source,
     list_sources,
 )
-from .excepts import ArchiveError, SelectionError
+from .excepts import ArchiveError, SelectionError, UnknownArchiveError
 
 
 # ---------------------------------------------------------------------------
@@ -166,8 +169,21 @@ def cmd_download(args) -> int:
     return 0 if (summary.failed == 0 and not summary.interrupted) else 1
 
 
+def _resolve_save_dir(value: str) -> Path:
+    """Accept either a filesystem directory or a source name (using default download_PATH)."""
+    p = Path(value).expanduser()
+    if p.exists() or "/" in value or "\\" in value or value.startswith("."):
+        return p.resolve()
+    try:
+        src = get_source(value)
+    except UnknownArchiveError:
+        return p.resolve()
+    return default_save_dir(src.meta.name)
+
+
 def cmd_status(args) -> int:
-    db = Path(args.save_dir).expanduser().resolve() / "download_state.sqlite3"
+    save_dir = _resolve_save_dir(args.save_dir)
+    db = save_dir / "download_state.sqlite3"
     if not db.is_file():
         raise ArchiveError(f"No download state database found at {db}")
     with TaskQueue(db) as queue:
@@ -204,7 +220,7 @@ def cmd_status(args) -> int:
 
 def cmd_export_aria2(args) -> int:
     out = export_aria2(
-        args.save_dir,
+        _resolve_save_dir(args.save_dir),
         output=args.output,
         include_failed=not args.pending_only,
         proxy=args.proxy,
@@ -219,7 +235,7 @@ def cmd_export_aria2(args) -> int:
 
 def cmd_build(args) -> int:
     out = build_grid(
-        args.save_dir,
+        _resolve_save_dir(args.save_dir),
         args.output,
         register=args.register,
         model_id=args.model_id,
@@ -276,7 +292,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("download", help="pre-filter and download spectra with resume")
     p.add_argument("source", help="source name (phoenix, bosz2024, bosz2017, allende2018)")
-    p.add_argument("save_dir", help="directory to store queue, spectra, and outputs")
+    p.add_argument(
+        "save_dir",
+        nargs="?",
+        default=None,
+        help=f"output directory (default: {config.download_PATH}<source>)",
+    )
     p.add_argument("--teff", type=_range, default=None, metavar="MIN:MAX")
     p.add_argument("--logg", type=_range, default=None, metavar="MIN:MAX")
     p.add_argument("--mh", "--feh", "--metallicity", dest="mh", type=_range, default=None, metavar="MIN:MAX")
@@ -301,14 +322,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_download)
 
-    p = sub.add_parser("status", help="inspect SQLite queue status in save_dir")
-    p.add_argument("save_dir")
+    p = sub.add_parser("status", help="inspect SQLite queue status in save_dir (or source name)")
+    p.add_argument("save_dir", help="download directory or source name (uses default download path)")
     p.add_argument("--show-failed", type=int, default=10)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_status)
 
     p = sub.add_parser("export-aria2", help="export unfinished tasks to an aria2c -i file")
-    p.add_argument("save_dir")
+    p.add_argument("save_dir", help="download directory or source name (uses default download path)")
     p.add_argument("-o", "--output", default=None)
     p.add_argument("--pending-only", action="store_true")
     p.add_argument("--proxy", default=None)
@@ -316,7 +337,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_export_aria2)
 
     p = sub.add_parser("build", help="merge a downloaded directory into a SpecGrid HDF5 file")
-    p.add_argument("save_dir")
+    p.add_argument("save_dir", help="download directory or source name (uses default download path)")
     p.add_argument("-o", "--output", required=True, help="output .h5 path")
     p.add_argument("--wave-range", type=_range, default=None, metavar="MIN:MAX")
     p.add_argument("--resample", type=_resample, default=None)

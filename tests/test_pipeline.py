@@ -256,3 +256,22 @@ def test_custom_post_process_callable(mock_server, tmp_path):
     assert summary.done == 8
     grid = SpecGrid.from_hdf5(summary.hdf5_path, lazy=False)
     assert grid.wave[0] >= 5000.0 and grid.wave[-1] <= 6000.0
+
+
+def test_default_save_dir_when_omitted(mock_server, tmp_path, monkeypatch):
+    from stellarSpecModel import config
+
+    monkeypatch.setattr(config, "download_PATH", str(tmp_path / "default_dl"))
+    base_url, _ = mock_server
+    src = _FakeSource(base_url)
+
+    summary = download_grid(
+        src,
+        teff=(5000, 6000),
+        logg=(4.0, 4.5),
+        mh=(-1.0, 0.0),
+        dry_run=True,
+        progress=False,
+    )
+    assert summary.save_dir == (tmp_path / "default_dl" / "phoenix").resolve()
+    assert (summary.save_dir / "download_state.sqlite3").is_file()

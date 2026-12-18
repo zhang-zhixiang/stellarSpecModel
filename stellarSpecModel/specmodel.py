@@ -588,9 +588,9 @@ class SpecModel:
         return hashlib.md5('|'.join(parts).encode('utf-8')).hexdigest()
 
     @classmethod
-    def from_download(cls, source, save_dir, **kwargs):
+    def from_download(cls, source, save_dir=None, **kwargs):
         """Download, build, and wrap a spectral grid in a :class:`SpecModel`."""
-        return cls(SpecGrid.from_download(source, save_dir, **kwargs))
+        return cls(SpecGrid.from_download(source, save_dir=save_dir, **kwargs))
 
     @classmethod
     def from_archive(cls, archive, save_dir=None, **kwargs):

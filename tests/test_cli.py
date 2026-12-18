@@ -49,3 +49,25 @@ def test_normalize_negative_range_argv():
     assert _normalize_argv(["download", "phoenix", "./out", "--teff", "5000:7000"]) == [
         "download", "phoenix", "./out", "--teff", "5000:7000",
     ]
+
+
+def test_download_save_dir_optional_and_source_name_resolution(tmp_path, monkeypatch):
+    from stellarSpecModel import config
+    from stellarSpecModel.cli import _normalize_argv, _resolve_save_dir, build_parser
+
+    monkeypatch.setattr(config, "download_PATH", str(tmp_path / "dl"))
+    parser = build_parser()
+
+    args_no_dir = parser.parse_args(
+        _normalize_argv(["download", "bosz2024", "--teff", "5000:7000", "--mh", "-2.0:0.5", "--dry-run"])
+    )
+    assert args_no_dir.source == "bosz2024"
+    assert args_no_dir.save_dir is None
+    assert args_no_dir.mh == (-2.0, 0.5)
+
+    args_with_dir = parser.parse_args(["download", "phoenix", "./custom", "--teff", "5000:6000"])
+    assert args_with_dir.save_dir == "./custom"
+
+    # Source name resolves to <config.download_PATH>/<canonical_source>
+    assert _resolve_save_dir("bosz") == (tmp_path / "dl" / "bosz2024").resolve()
+    assert _resolve_save_dir("phoenix") == (tmp_path / "dl" / "phoenix").resolve()

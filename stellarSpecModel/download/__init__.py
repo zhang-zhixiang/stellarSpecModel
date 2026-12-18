@@ -14,6 +14,7 @@ from .pipeline import (
     DownloadSummary,
     PostProcessConfig,
     build_grid,
+    default_save_dir,
     download_grid,
     export_aria2,
 )
@@ -31,6 +32,7 @@ __all__ = [
     "download_grid",
     "build_grid",
     "export_aria2",
+    "default_save_dir",
     "PostProcessConfig",
     "DownloadSummary",
     "list_sources",

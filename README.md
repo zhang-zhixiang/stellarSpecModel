@@ -202,8 +202,8 @@ flux = model.get_flux(teff=5777, logg=4.44, feh=0.0)
 ssm sources
 ssm describe bosz2024
 
-# Dry-run pre-filtering without downloading
-ssm download bosz2024 ./grids/bosz --teff 5000:7000 --logg 2.5:5.0 \
+# Dry-run pre-filtering without downloading (save_dir is optional; defaults to ~/.stellarSpecModel/download/<source>)
+ssm download bosz2024 --teff 5000:7000 --logg 2.5:5.0 \
     --mh -2.0:0.5 --alpha 0:0 --cm 0:0 --vmicro 2:2 --resolution 50000 --dry-run
 
 # Resumable download + streaming crop/resample + raw cleanup + HDF5 build
@@ -211,8 +211,8 @@ ssm download phoenix ./grids/phoenix --teff 5000:7000 --logg 2.5:5.0 \
     --mh -2.0:0.5 --alpha 0:0 --wave-range 3800:9000 --resample log:1e-4 \
     --workers 6 --no-keep-raw --build-h5 ./grids/phoenix.h5
 
-# Inspect SQLite queue status, export aria2c manifest, or merge HDF5 separately
-ssm status ./grids/phoenix
+# Inspect SQLite queue status, export aria2c manifest, or merge HDF5 separately (accepts save_dir or source name)
+ssm status bosz2024
 ssm export-aria2 ./grids/phoenix -o todo.aria2
 ssm build ./grids/phoenix -o ./grids/phoenix.h5 --register
 

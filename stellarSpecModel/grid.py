@@ -251,7 +251,7 @@ class SpecGrid:
     # download integration (network code lives in ``stellarSpecModel.download``)
     # ------------------------------------------------------------------
     @classmethod
-    def from_download(cls, source, save_dir, **kwargs):
+    def from_download(cls, source, save_dir=None, **kwargs):
         """Download, build, and load a grid from a supported spectral source.
 
         Thin convenience wrapper over :func:`stellarSpecModel.download.download_grid`
@@ -272,10 +272,7 @@ class SpecGrid:
     @classmethod
     def from_archive(cls, archive, save_dir=None, **kwargs):
         """Backward-compatible wrapper forwarding to :meth:`from_download`."""
-        from . import config
-
-        target_dir = save_dir or (Path(config.archive_PATH).expanduser() / str(archive))
-        return cls.from_download(archive, target_dir, **kwargs)
+        return cls.from_download(archive, save_dir=save_dir, **kwargs)
 
     @classmethod
     def list_sources(cls):

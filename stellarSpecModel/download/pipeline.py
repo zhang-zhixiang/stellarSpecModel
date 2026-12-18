@@ -19,6 +19,7 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 import h5py
 import numpy as np
 
+from .. import config
 from ..excepts import GridBuildError, SelectionError
 from ..grid import _encode_attr
 from ..preprocess.resample import resample_spectrum
@@ -276,9 +277,14 @@ def _apply_single_postprocess(
     return target_wave, log_flux
 
 
+def default_save_dir(source_name: str) -> Path:
+    """Return the default download directory ``<config.download_PATH>/<source_name>``."""
+    return (Path(config.download_PATH).expanduser() / str(source_name)).resolve()
+
+
 def download_grid(
     source: str | GridSource,
-    save_dir: str | Path,
+    save_dir: str | Path | None = None,
     *,
     teff: tuple[float, float] | float | None = None,
     logg: tuple[float, float] | float | None = None,
@@ -311,9 +317,10 @@ def download_grid(
     source : str or GridSource
         Source name (``"phoenix"``, ``"bosz2024"``, ``"bosz2017"``, ``"allende2018"``)
         or a custom object implementing ``GridSource``.
-    save_dir : str or Path
+    save_dir : str or Path, optional
         Working directory holding ``download_state.sqlite3``, ``raw/``, ``processed/``,
-        ``shared/``, and ``meta/``.
+        ``shared/``, and ``meta/``. Defaults to ``~/.stellarSpecModel/download/<source>``
+        (overridable via ``stellarSpecModel_download_PATH``).
     teff, logg, mh, feh, alpha, cm, vmicro : (min, max) or float, optional
         Parameter bounds for pre-filtering before any spectral file is downloaded.
         ``feh`` is accepted as an alias for ``mh``.
@@ -393,7 +400,10 @@ def download_grid(
     if streaming_process and pp_callable is None and pp_config is None:
         pp_config = PostProcessConfig()
 
-    save_path = Path(save_dir).expanduser().resolve()
+    if save_dir is None:
+        save_path = default_save_dir(meta.name)
+    else:
+        save_path = Path(save_dir).expanduser().resolve()
     meta_dir = save_path / "meta"
     shared_dir = save_path / "shared"
     raw_dir = save_path / "raw"
@@ -693,7 +703,10 @@ def export_aria2(
     against the same ``save_dir`` will automatically pick up the downloaded files,
     validate them, run post-processing, and mark them ``done``.
     """
-    save_path = Path(save_dir).expanduser().resolve()
+    if save_dir is None:
+        save_path = default_save_dir(meta.name)
+    else:
+        save_path = Path(save_dir).expanduser().resolve()
     db_path = save_path / _DB_FILENAME
     if not db_path.is_file():
         raise FileNotFoundError(f"No download queue found at {db_path}")
@@ -741,7 +754,10 @@ def build_grid(
     chunked compressed HDF5 dataset (O(1) RAM per spectrum), writing explicit
     flux units, wavelength units, and vacuum/air wavelength frame metadata.
     """
-    save_path = Path(save_dir).expanduser().resolve()
+    if save_dir is None:
+        save_path = default_save_dir(meta.name)
+    else:
+        save_path = Path(save_dir).expanduser().resolve()
     db_path = save_path / _DB_FILENAME
     if not db_path.is_file():
         raise FileNotFoundError(f"No download queue found at {db_path}")

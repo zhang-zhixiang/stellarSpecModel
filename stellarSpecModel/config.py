@@ -9,6 +9,7 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 
 cache_PATH = os.getenv('stellarSpecModel_cache_PATH', f'{home_dir}/.stellarSpecModel/cache/')
 grid_PATH = os.getenv('stellarSpecModel_grid_PATH', f'{home_dir}/.stellarSpecModel/grid_data/')
+download_PATH = os.getenv('stellarSpecModel_download_PATH', f'{home_dir}/.stellarSpecModel/download/')
 archive_PATH = os.getenv('stellarSpecModel_archive_PATH', f'{home_dir}/.stellarSpecModel/archive/')
 
 default_registry_file = PACKAGE_DIR / "default_registry.json"
