@@ -153,7 +153,7 @@ class SpecModel:
         if not isinstance(wavelength, dict):
             raise ValueError(f"'wavelength' must be a dict, got {type(wavelength).__name__}.")
 
-        allowed_top = {"range", "method", "step", "grid", "resample"}
+        allowed_top = {"range", "method", "step", "resolution", "R", "grid", "resample"}
         unknown = set(wavelength.keys()) - allowed_top
         if unknown:
             raise ValueError(
@@ -175,45 +175,75 @@ class SpecModel:
 
         has_resample = wavelength.get("resample") is not None
         has_flat_resample = any(
-            wavelength.get(k) is not None for k in ("method", "step", "grid")
+            wavelength.get(k) is not None for k in ("method", "step", "resolution", "R", "grid")
         )
         if has_resample and has_flat_resample:
             raise ValueError(
-                "Cannot mix 'resample' with top-level 'method', 'step', or 'grid'."
+                "Cannot mix 'resample' with top-level 'method', 'step', 'resolution', 'R', or 'grid'."
             )
+
+        def _parse_resample_fields(src: dict) -> None:
+            if src.get("grid") is not None:
+                if any(src.get(k) is not None for k in ("method", "step", "resolution", "R")):
+                    raise ValueError(
+                        "'grid' cannot be used together with 'method', 'step', or 'resolution'."
+                    )
+                out["grid"] = np.asarray(src["grid"], dtype=np.float64)
+                return
+
+            method_val = src.get("method")
+            step_val = src.get("step")
+            res_val = src.get("resolution")
+            r_val = src.get("R")
+
+            if res_val is not None and r_val is not None:
+                raise ValueError("Cannot specify both 'resolution' and 'R'.")
+            if res_val is None:
+                res_val = r_val
+
+            if step_val is not None and res_val is not None:
+                raise ValueError("Cannot specify both 'step' and 'resolution'.")
+
+            if res_val is not None:
+                res_f = float(res_val)
+                if not np.isfinite(res_f) or res_f <= 0:
+                    raise ValueError(
+                        f"'resolution' must be a positive finite number, got {res_val}."
+                    )
+                if method_val is not None and str(method_val).lower() not in ("log", "dln", "r"):
+                    raise ValueError(
+                        f"'resolution' is only supported with logarithmic resampling "
+                        f"('method': 'log'), got method={method_val!r}."
+                    )
+                out["method"] = "log"
+                out["step"] = 1.0 / res_f
+                return
+
+            if method_val is not None:
+                out["method"] = str(method_val)
+            if step_val is not None:
+                out["step"] = float(step_val)
 
         if has_resample:
             rs = wavelength["resample"]
             if isinstance(rs, dict):
-                allowed_rs = {"method", "step", "grid"}
+                allowed_rs = {"method", "step", "resolution", "R", "grid"}
                 unknown_rs = set(rs.keys()) - allowed_rs
                 if unknown_rs:
                     raise ValueError(
                         f"Unknown 'resample' option(s): {sorted(unknown_rs)}. "
                         f"Allowed keys: {sorted(allowed_rs)}."
                     )
-                if rs.get("grid") is not None:
-                    if rs.get("method") is not None or rs.get("step") is not None:
-                        raise ValueError("'grid' cannot be used together with 'method' or 'step'.")
-                    out["grid"] = np.asarray(rs["grid"], dtype=np.float64)
-                else:
-                    if rs.get("method") is not None:
-                        out["method"] = str(rs["method"])
-                    if rs.get("step") is not None:
-                        out["step"] = float(rs["step"])
+                _parse_resample_fields(rs)
             elif isinstance(rs, (np.ndarray, list, tuple)):
                 out["grid"] = np.asarray(rs, dtype=np.float64)
             else:
                 raise ValueError(
-                    "'resample' must be a dict ({'method', 'step'}) or a 1D wavelength array."
+                    "'resample' must be a dict ({'method', 'step'|'resolution'}) "
+                    "or a 1D wavelength array."
                 )
         else:
-            if wavelength.get("grid") is not None:
-                out["grid"] = np.asarray(wavelength["grid"], dtype=np.float64)
-            if wavelength.get("method") is not None:
-                out["method"] = str(wavelength["method"])
-            if wavelength.get("step") is not None:
-                out["step"] = float(wavelength["step"])
+            _parse_resample_fields(wavelength)
 
         return out
 
@@ -422,12 +452,12 @@ class SpecModel:
                 ...     }
                 ... }
 
-                Example (logarithmic sampling):
+                Example (logarithmic sampling by step or resolution R = lambda / dlambda):
 
                 >>> wavelength={
                 ...     "resample": {
                 ...         "method": "log",
-                ...         "step": 1e-4
+                ...         "step": 1e-4          # or "resolution": 10000
                 ...     }
                 ... }
 

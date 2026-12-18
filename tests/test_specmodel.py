@@ -67,6 +67,46 @@ def test_derive_flat_and_nested_resample_share_cache_and_conserve_flux(
     np.testing.assert_allclose(d_lin.get_flux(teff=4000.0, logg=3.0), 100.0, rtol=1e-5)
 
 
+def test_derive_resample_by_resolution_matches_step_and_validates(
+    tiny_grid, isolated_registry, isolated_paths
+):
+    """resolution=R is equivalent to method='log', step=1/R and shares the same cache key."""
+    model = SpecModel(tiny_grid)
+
+    d_res = model.derive(
+        wavelength={"range": (4000.0, 8000.0), "resample": {"method": "log", "resolution": 200}}
+    )
+    d_short = model.derive(
+        wavelength={"range": (4000.0, 8000.0), "resample": {"resolution": 200}}
+    )
+    d_flat = model.derive(
+        wavelength={"range": (4000.0, 8000.0), "resolution": 200}
+    )
+    d_step = model.derive(
+        wavelength={"range": (4000.0, 8000.0), "resample": {"method": "log", "step": 1.0 / 200}}
+    )
+
+    assert d_res.metadata["id"] == d_short.metadata["id"] == d_flat.metadata["id"] == d_step.metadata["id"]
+    assert d_res.metadata["wave_sampling"] == "log"
+    dln = np.diff(np.log(d_res.wave))
+    np.testing.assert_allclose(dln, dln[0], rtol=1e-6)
+    assert (1.0 / dln[0]) == pytest.approx(200.0, rel=1e-2)
+
+    # Validation errors: step + resolution together, linear + resolution, non-positive resolution
+    with pytest.raises(ValueError, match="Cannot specify both 'step' and 'resolution'"):
+        model.derive(
+            wavelength={"range": (4000.0, 8000.0), "resample": {"method": "log", "step": 1e-3, "resolution": 1000}}
+        )
+    with pytest.raises(ValueError, match="only supported with logarithmic"):
+        model.derive(
+            wavelength={"range": (4000.0, 8000.0), "resample": {"method": "linear", "resolution": 1000}}
+        )
+    with pytest.raises(ValueError, match="positive finite number"):
+        model.derive(
+            wavelength={"range": (4000.0, 8000.0), "resample": {"method": "log", "resolution": 0}}
+        )
+
+
 def test_derive_rejects_unknown_and_out_of_bounds_wavelength(
     tiny_grid, isolated_registry, isolated_paths
 ):

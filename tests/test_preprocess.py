@@ -105,6 +105,9 @@ def test_wave_spec_log():
 def test_wave_spec_from_user_forms():
     assert wave_spec_from_user(None) is None
     assert wave_spec_from_user({"method": "log", "step": 1e-4}).kind == "dln"
+    assert wave_spec_from_user({"method": "log", "resolution": 7500}).kind == "R"
+    assert wave_spec_from_user({"method": "log", "resolution": 7500}).value == 7500.0
+    assert wave_spec_from_user({"resolution": 7500}).kind == "R"
     assert wave_spec_from_user({"method": "linear", "step": 1.0}).kind == "linear"
     grid = np.linspace(4000, 5000, 10)
     assert wave_spec_from_user({"grid": grid}).kind == "array"

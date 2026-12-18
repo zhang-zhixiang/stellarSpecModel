@@ -89,23 +89,33 @@ def wave_spec_from_user(spec: Mapping | WaveSpec | None) -> WaveSpec | None:
     if "grid" in spec:
         return WaveSpec(kind="array", value=np.asarray(spec["grid"], dtype=np.float64))
     method = spec.get("method")
+    res_val = spec.get("resolution") if spec.get("resolution") is not None else spec.get("R")
     if method is None:
         if "dln" in spec:
             return WaveSpec(kind="dln", value=float(spec["dln"]))
-        if "R" in spec:
-            return WaveSpec(kind="R", value=float(spec["R"]))
-        raise SelectionError("resample dict needs 'method' (log/linear) or 'grid'")
+        if res_val is not None:
+            return WaveSpec(kind="R", value=float(res_val))
+        raise SelectionError("resample dict needs 'method' (log/linear), 'resolution'/'R', or 'grid'")
     method = str(method).lower()
     if method in ("log", "dln"):
+        if res_val is not None:
+            if "step" in spec or "dln" in spec:
+                raise SelectionError("cannot specify both 'step'/'dln' and 'resolution'/'R'")
+            return WaveSpec(kind="R", value=float(res_val))
         if "step" not in spec and "dln" not in spec:
-            raise SelectionError("log resampling needs 'step' (delta ln lambda)")
+            raise SelectionError("log resampling needs 'step' (delta ln lambda) or 'resolution'")
         return WaveSpec(kind="dln", value=float(spec["step"] if "step" in spec else spec["dln"]))
     if method in ("linear", "lin"):
+        if res_val is not None:
+            raise SelectionError("'resolution' is only supported with logarithmic resampling")
         if "step" not in spec:
             raise SelectionError("linear resampling needs 'step' (Angstrom)")
         return WaveSpec(kind="linear", value=float(spec["step"]))
     if method in ("r", "R"):
-        return WaveSpec(kind="R", value=float(spec["step"]))
+        val = res_val if res_val is not None else spec.get("step")
+        if val is None:
+            raise SelectionError("R resampling needs 'resolution' or 'step'")
+        return WaveSpec(kind="R", value=float(val))
     raise SelectionError(f"unsupported resampling method {method!r}")
 
 
