@@ -169,8 +169,14 @@ def cmd_download(args) -> int:
     return 0 if (summary.failed == 0 and not summary.interrupted) else 1
 
 
-def _resolve_save_dir(value: str) -> Path:
-    """Accept either a filesystem directory or a source name (using default download_PATH)."""
+def _resolve_save_dir(value: str, resolution: int | str | None = None) -> Path:
+    """Resolve a download directory from an explicit path or a source name.
+
+    When ``value`` is a source name (e.g. ``phoenix``), resolves under
+    ``<config.download_PATH>/<source>/<resolution>`` (falling back cleanly to
+    legacy ``<config.download_PATH>/<source>`` or the single existing resolution
+    subdirectory if unambiguous).
+    """
     p = Path(value).expanduser()
     if p.exists() or "/" in value or "\\" in value or value.startswith("."):
         return p.resolve()
@@ -178,11 +184,40 @@ def _resolve_save_dir(value: str) -> Path:
         src = get_source(value)
     except UnknownArchiveError:
         return p.resolve()
-    return default_save_dir(src.meta.name)
+
+    if resolution is not None:
+        return default_save_dir(src.meta.name, src.select_resolution(resolution))
+
+    # 1) Default resolution subdir
+    default_res_dir = default_save_dir(src.meta.name, src.select_resolution(None))
+    if (default_res_dir / "download_state.sqlite3").is_file():
+        return default_res_dir
+
+    # 2) Legacy flat <download_PATH>/<source> layout (backward compatibility)
+    legacy_dir = default_save_dir(src.meta.name)
+    if (legacy_dir / "download_state.sqlite3").is_file():
+        return legacy_dir
+
+    # 3) Any single existing resolution subdir under <download_PATH>/<source>/
+    if legacy_dir.is_dir():
+        found = sorted(
+            d for d in legacy_dir.iterdir()
+            if d.is_dir() and (d / "download_state.sqlite3").is_file()
+        )
+        if len(found) == 1:
+            return found[0].resolve()
+        if len(found) > 1:
+            names = ", ".join(d.name for d in found)
+            raise SelectionError(
+                f"Multiple downloaded resolutions found for {src.meta.name!r}: {names}. "
+                f"Pass --resolution <tier> or an explicit directory path."
+            )
+
+    return default_res_dir
 
 
 def cmd_status(args) -> int:
-    save_dir = _resolve_save_dir(args.save_dir)
+    save_dir = _resolve_save_dir(args.save_dir, resolution=args.resolution)
     db = save_dir / "download_state.sqlite3"
     if not db.is_file():
         raise ArchiveError(f"No download state database found at {db}")
@@ -220,7 +255,7 @@ def cmd_status(args) -> int:
 
 def cmd_export_aria2(args) -> int:
     out = export_aria2(
-        _resolve_save_dir(args.save_dir),
+        _resolve_save_dir(args.save_dir, resolution=args.resolution),
         output=args.output,
         include_failed=not args.pending_only,
         proxy=args.proxy,
@@ -235,7 +270,7 @@ def cmd_export_aria2(args) -> int:
 
 def cmd_build(args) -> int:
     out = build_grid(
-        _resolve_save_dir(args.save_dir),
+        _resolve_save_dir(args.save_dir, resolution=args.resolution),
         args.output,
         register=args.register,
         model_id=args.model_id,
@@ -395,6 +430,8 @@ def generate_completion(shell: str, parser: argparse.ArgumentParser | None = Non
                 cases.append(
                     f'        {cmd})\n'
                     f'            case "${{prev}}" in\n'
+                    f'                -R|--resolution)\n'
+                    f'                    COMPREPLY=( $(compgen -W "{res_str}" -- "${{cur}}") ); return 0 ;;\n'
                     f'                -o|--output)\n'
                     f'                    COMPREPLY=( $(compgen -f -- "${{cur}}") ); return 0 ;;\n'
                     f'            esac\n'
@@ -489,6 +526,7 @@ def generate_completion(shell: str, parser: argparse.ArgumentParser | None = Non
                 cases.append(
                     f'        {cmd})\n'
                     f'            case "${{prev}}" in\n'
+                    f'                -R|--resolution) _values "resolution" $resolutions; return ;;\n'
                     f'                -o|--output) _files; return ;;\n'
                     f'            esac\n'
                     f'            if [[ "${{cur}}" == -* ]]; then\n'
@@ -587,7 +625,7 @@ def build_parser() -> argparse.ArgumentParser:
         "save_dir",
         nargs="?",
         default=None,
-        help=f"output directory (default: {config.download_PATH}<source>)",
+        help=f"output directory (default: {config.download_PATH}<source>/<resolution>)",
     )
     p.add_argument("--teff", type=_range, default=None, metavar="MIN:MAX")
     p.add_argument("--logg", type=_range, default=None, metavar="MIN:MAX")
@@ -615,12 +653,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("status", help="inspect SQLite queue status in save_dir (or source name)")
     p.add_argument("save_dir", help="download directory or source name (uses default download path)")
+    p.add_argument("--resolution", "-R", type=_resolution, default=None,
+                   help="resolution tier when specifying a source name")
     p.add_argument("--show-failed", type=int, default=10)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_status)
 
     p = sub.add_parser("export-aria2", help="export unfinished tasks to an aria2c -i file")
     p.add_argument("save_dir", help="download directory or source name (uses default download path)")
+    p.add_argument("--resolution", "-R", type=_resolution, default=None,
+                   help="resolution tier when specifying a source name")
     p.add_argument("-o", "--output", default=None)
     p.add_argument("--pending-only", action="store_true")
     p.add_argument("--proxy", default=None)
@@ -629,6 +671,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("build", help="merge a downloaded directory into a SpecGrid HDF5 file")
     p.add_argument("save_dir", help="download directory or source name (uses default download path)")
+    p.add_argument("--resolution", "-R", type=_resolution, default=None,
+                   help="resolution tier when specifying a source name")
     p.add_argument(
         "-o", "--output",
         default=None,

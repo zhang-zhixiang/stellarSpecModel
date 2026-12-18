@@ -287,5 +287,70 @@ def test_default_save_dir_when_omitted(mock_server, tmp_path, monkeypatch):
         dry_run=True,
         progress=False,
     )
-    assert summary.save_dir == (tmp_path / "default_dl" / "phoenix").resolve()
+    assert summary.save_dir == (tmp_path / "default_dl" / "phoenix" / "r50000").resolve()
     assert (summary.save_dir / "download_state.sqlite3").is_file()
+
+
+def test_prevents_mixing_resolution_or_conflicting_post_process(mock_server, tmp_path):
+    from stellarSpecModel.excepts import SelectionError
+
+    base_url, _ = mock_server
+    save_dir = tmp_path / "isolated_run"
+    src = _FakeSource(base_url)
+
+    s1 = download_grid(
+        src,
+        save_dir,
+        teff=(5000, 6000),
+        logg=(4.0, 4.5),
+        mh=(-1.0, 0.0),
+        wave_range=(4000.0, 8000.0),
+        resample={"method": "log", "step": 1e-2},
+        keep_raw=False,
+        workers=2,
+        progress=False,
+    )
+    assert s1.done == 8
+
+    # Switching resolution inside the same save_dir must raise SelectionError
+    class _OtherResSource(_FakeSource):
+        def select_resolution(self, target):
+            return "r10000"
+
+    with pytest.raises(SelectionError, match="already contains resolution"):
+        download_grid(
+            _OtherResSource(base_url),
+            save_dir,
+            teff=(5000, 6000),
+            logg=(4.0, 4.5),
+            mh=(-1.0, 0.0),
+            progress=False,
+        )
+
+    # Switching wave_range / resample on existing processed spectra must raise SelectionError
+    with pytest.raises(SelectionError, match="conflicts with requested post_process"):
+        download_grid(
+            src,
+            save_dir,
+            teff=(5000, 6000),
+            logg=(4.0, 4.5),
+            mh=(-1.0, 0.0),
+            wave_range=(4500.0, 7500.0),
+            resample={"method": "log", "step": 2e-2},
+            keep_raw=False,
+            progress=False,
+        )
+
+    # build_grid() explicitly passed wave_range/resample MUST genuinely re-crop & resample processed .npy!
+    rebuilt_h5 = build_grid(
+        save_dir,
+        tmp_path / "recropped.h5",
+        wave_range=(4500.0, 6500.0),
+        resample={"method": "linear", "step": 50.0},
+        progress=False,
+    )
+    grid = SpecGrid.from_hdf5(rebuilt_h5, lazy=False)
+    assert grid.wave[0] == pytest.approx(4500.0)
+    assert grid.wave[-1] == pytest.approx(6500.0)
+    assert grid.n_wave == 41  # (6500 - 4500) / 50 + 1
+    assert np.all(np.isfinite(grid.flux_tensor))

@@ -202,7 +202,7 @@ flux = model.get_flux(teff=5777, logg=4.44, feh=0.0)
 ssm sources
 ssm describe bosz2024
 
-# Dry-run pre-filtering without downloading (save_dir is optional; defaults to ~/.stellarSpecModel/download/<source>)
+# Dry-run pre-filtering without downloading (save_dir is optional; defaults to ~/.stellarSpecModel/download/<source>/<resolution>)
 ssm download bosz2024 --teff 5000:7000 --logg 2.5:5.0 \
     --mh -2.0:0.5 --alpha 0:0 --cm 0:0 --vmicro 2:2 --resolution 50000 --dry-run
 

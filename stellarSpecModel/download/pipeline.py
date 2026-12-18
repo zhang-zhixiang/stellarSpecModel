@@ -277,9 +277,43 @@ def _apply_single_postprocess(
     return target_wave, log_flux
 
 
-def default_save_dir(source_name: str) -> Path:
-    """Return the default download directory ``<config.download_PATH>/<source_name>``."""
-    return (Path(config.download_PATH).expanduser() / str(source_name)).resolve()
+def default_save_dir(source_name: str, resolution: str | None = None) -> Path:
+    """Return ``<config.download_PATH>/<source_name>[/<resolution>]``."""
+    base = Path(config.download_PATH).expanduser() / str(source_name)
+    if resolution:
+        base = base / str(resolution)
+    return base.resolve()
+
+
+def _post_process_fingerprint(
+    *,
+    pp_config: PostProcessConfig | None,
+    pp_callable: Callable | None,
+) -> dict[str, Any] | None:
+    """Build a JSON-serializable descriptor of streaming post-processing settings."""
+    if pp_callable is not None:
+        return {"kind": "callable", "name": getattr(pp_callable, "__qualname__", repr(pp_callable))}
+    if pp_config is None:
+        return None
+    ws = wave_spec_from_user(pp_config.resample)
+    resample_desc: Any = None
+    if ws is not None:
+        if ws.kind == "array":
+            arr = np.asarray(ws.value, dtype=np.float64)
+            resample_desc = {
+                "kind": "array",
+                "sha1": hashlib.sha1(arr.tobytes()).hexdigest(),
+                "n": int(arr.size),
+            }
+        else:
+            resample_desc = {"kind": ws.kind, "value": ws.value, "range": list(ws.range) if ws.range else None}
+    return {
+        "kind": "config",
+        "wave_range": list(pp_config.wave_range) if pp_config.wave_range is not None else None,
+        "resample": resample_desc,
+        "zero_policy": pp_config.zero_policy,
+        "dtype": str(pp_config.dtype),
+    }
 
 
 def download_grid(
@@ -401,7 +435,7 @@ def download_grid(
         pp_config = PostProcessConfig()
 
     if save_dir is None:
-        save_path = default_save_dir(meta.name)
+        save_path = default_save_dir(meta.name, res_tag)
     else:
         save_path = Path(save_dir).expanduser().resolve()
     meta_dir = save_path / "meta"
@@ -440,6 +474,41 @@ def download_grid(
         ) as fetcher, TaskQueue(save_path / _DB_FILENAME) as queue:
             queue.reset_interrupted()
 
+            # Guard against accidentally mixing different sources, resolutions, or
+            # incompatible streaming post-processing configs inside the same save_dir.
+            existing_meta = queue.get_meta()
+            existing_counts = queue.summary()
+            if existing_counts["total"] > 0 and existing_meta:
+                prev_source = existing_meta.get("source")
+                prev_res = existing_meta.get("resolution")
+                if prev_source and prev_source != meta.name:
+                    raise SelectionError(
+                        f"Directory {save_path} already belongs to source {prev_source!r}, "
+                        f"cannot mix with {meta.name!r}. Use a separate save_dir."
+                    )
+                if prev_res and prev_res != res_tag:
+                    raise SelectionError(
+                        f"Directory {save_path} already contains resolution {prev_res!r}, "
+                        f"cannot mix with {res_tag!r}. Use a separate save_dir (e.g. "
+                        f"{save_path.parent / res_tag})."
+                    )
+
+            pp_desc = _post_process_fingerprint(pp_config=pp_config, pp_callable=pp_callable)
+            tw_file = processed_dir / "target_wave.npy"
+            if (
+                streaming_process
+                and tw_file.is_file()
+                and existing_meta.get("post_process") is not None
+                and existing_meta.get("post_process") != pp_desc
+            ):
+                raise SelectionError(
+                    f"Directory {save_path} already has processed spectra with "
+                    f"post_process={existing_meta.get('post_process')}, which conflicts "
+                    f"with requested post_process={pp_desc}. Use a new save_dir, keep "
+                    f"the original wave_range/resample to resume, or run build_grid() "
+                    f"with the desired wave_range/resample."
+                )
+
             t_disc = time.monotonic()
             items = src.list_items(
                 filters, res_tag, fetcher, meta_dir, refresh=refresh_index
@@ -462,6 +531,7 @@ def download_grid(
                 "abundance_scale": meta.abundance_scale,
                 "filters": {k: list(v) for k, v in filters.items()},
                 "keep_raw": bool(keep_raw),
+                "post_process": pp_desc,
             })
 
             item_ids = [it.task_id for it in items]
@@ -498,7 +568,6 @@ def download_grid(
             # Pre-compute target_wave if deterministic, or reuse an existing one from a resumed run
             target_wave_lock = threading.Lock()
             target_wave_box: dict[str, Any] = {"wave": None}
-            tw_file = processed_dir / "target_wave.npy"
             if streaming_process:
                 if tw_file.is_file():
                     target_wave_box["wave"] = np.load(tw_file)
@@ -666,8 +735,8 @@ def download_grid(
                 h5_target,
                 register=register,
                 overwrite=True,
-                wave_range=pp_config.wave_range if pp_config else None,
-                resample=pp_config.resample if pp_config else None,
+                wave_range=None if streaming_process else (pp_config.wave_range if pp_config else None),
+                resample=None if streaming_process else (pp_config.resample if pp_config else None),
                 progress=progress,
             )
 
@@ -705,7 +774,7 @@ def export_aria2(
     validate them, run post-processing, and mark them ``done``.
     """
     if save_dir is None:
-        save_path = default_save_dir(meta.name)
+        save_path = default_save_dir(meta.name, res_tag)
     else:
         save_path = Path(save_dir).expanduser().resolve()
     db_path = save_path / _DB_FILENAME
@@ -765,7 +834,8 @@ def build_grid(
 
     with TaskQueue(db_path) as queue:
         run_meta = queue.get_meta()
-        done_records = queue.get_done()
+        res_filter = run_meta.get("resolution")
+        done_records = queue.get_done(resolution=res_filter)
 
     if not done_records:
         raise GridBuildError(f"No completed tasks found in {save_path}")
@@ -811,8 +881,24 @@ def build_grid(
     wave_spec = wave_spec_from_user(resample)
     norm_wr = _normalize_range(wave_range, "wave_range") if wave_range is not None else None
 
+    processed_regrid = False
+    stored_wave: np.ndarray | None = None
     if use_processed:
-        target_wave = np.asarray(np.load(tw_file), dtype=np.float64)
+        stored_wave = np.asarray(np.load(tw_file), dtype=np.float64)
+        if norm_wr is not None or wave_spec is not None:
+            tw = _compute_target_wave(
+                wave_spec=wave_spec,
+                wave_range=norm_wr,
+                native_wave=stored_wave,
+                fallback_range=(float(stored_wave[0]), float(stored_wave[-1])),
+            )
+            target_wave = tw if tw is not None else stored_wave
+            processed_regrid = not (
+                target_wave.shape == stored_wave.shape
+                and np.allclose(target_wave, stored_wave, rtol=1e-12, atol=0)
+            )
+        else:
+            target_wave = stored_wave
         for rec in done_records:
             for pe in rec.processed_entries:
                 npy_path = save_path / pe["path"]
@@ -939,15 +1025,30 @@ def build_grid(
             )
 
             if use_processed:
+                assert stored_wave is not None
                 for params, npy_path, _ in entries:
                     idx = tuple(index_maps[k][round(params[k], 6)] for k in axis_names)
-                    arr = np.asarray(np.load(npy_path), dtype=out_dtype)
-                    if arr.size != n_wave:
+                    arr = np.asarray(np.load(npy_path), dtype=np.float64)
+                    if arr.size != stored_wave.size:
                         raise GridBuildError(
-                            f"{npy_path}: spectrum length {arr.size} != target_wave {n_wave}"
+                            f"{npy_path}: spectrum length {arr.size} != stored wave {stored_wave.size}"
                         )
-                    flux_dset[idx] = arr
-                    valid_mask[idx] = bool(np.all(np.isfinite(arr)))
+                    if processed_regrid:
+                        if norm_wr is not None:
+                            m = (stored_wave >= norm_wr[0]) & (stored_wave <= norm_wr[1])
+                            w_use = stored_wave[m]
+                            lin_flux = np.power(10.0, arr[m])
+                        else:
+                            w_use = stored_wave
+                            lin_flux = np.power(10.0, arr)
+                        resampled = resample_spectrum(w_use, lin_flux, target_wave)
+                        arr_out = _to_log10_flux(
+                            resampled, zero_policy=zero_policy, dtype=dtype
+                        )
+                    else:
+                        arr_out = np.asarray(arr, dtype=out_dtype)
+                    flux_dset[idx] = arr_out
+                    valid_mask[idx] = bool(np.all(np.isfinite(arr_out)))
                     for k in axis_names:
                         grid_parameters[k][idx] = params[k]
                     if write_bar is not None:

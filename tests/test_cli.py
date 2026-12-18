@@ -74,9 +74,27 @@ def test_download_save_dir_optional_and_source_name_resolution(tmp_path, monkeyp
     assert args_build.output is None
     assert args_build.register is True
 
-    # Source name resolves to <config.download_PATH>/<canonical_source>
-    assert _resolve_save_dir("bosz") == (tmp_path / "dl" / "bosz2024").resolve()
-    assert _resolve_save_dir("phoenix") == (tmp_path / "dl" / "phoenix").resolve()
+    # Source name resolves to <config.download_PATH>/<canonical_source>/<default_resolution>
+    assert _resolve_save_dir("bosz") == (tmp_path / "dl" / "bosz2024" / "r50000").resolve()
+    assert _resolve_save_dir("phoenix") == (tmp_path / "dl" / "phoenix" / "R10000").resolve()
+    assert _resolve_save_dir("phoenix", resolution="A1") == (tmp_path / "dl" / "phoenix" / "A1").resolve()
+
+    # Legacy flat <download_PATH>/<source>/download_state.sqlite3 stays backward-compatible
+    legacy_dir = tmp_path / "dl" / "phoenix"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    (legacy_dir / "download_state.sqlite3").write_bytes(b"")
+    assert _resolve_save_dir("phoenix") == legacy_dir.resolve()
+
+    # When multiple resolution subdirs exist (and no default/legacy db), ask for --resolution
+    import pytest
+    from stellarSpecModel.excepts import SelectionError
+    for res in ("r500", "r1000"):
+        d = tmp_path / "dl" / "bosz2024" / res
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "download_state.sqlite3").write_bytes(b"")
+    with pytest.raises(SelectionError, match="Multiple downloaded resolutions"):
+        _resolve_save_dir("bosz2024")
+    assert _resolve_save_dir("bosz2024", resolution=500) == (tmp_path / "dl" / "bosz2024" / "r500").resolve()
 
 
 def test_completion_bash_and_zsh_valid_syntax(capsys):

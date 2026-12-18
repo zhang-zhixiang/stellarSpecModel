@@ -284,21 +284,33 @@ class TaskQueue:
             records = [r for r in records if r.task_id in id_set]
         return records
 
-    def get_unfinished(self, *, include_failed: bool = True) -> list[TaskRecord]:
+    def get_unfinished(
+        self,
+        *,
+        include_failed: bool = True,
+        resolution: str | None = None,
+    ) -> list[TaskRecord]:
         statuses = ("pending", "downloading", "failed") if include_failed else ("pending", "downloading")
         placeholders = ",".join("?" for _ in statuses)
+        sql = f"SELECT * FROM tasks WHERE status IN ({placeholders})"
+        params: list[Any] = list(statuses)
+        if resolution is not None:
+            sql += " AND resolution = ?"
+            params.append(resolution)
+        sql += " ORDER BY task_id"
         with self._lock:
-            rows = self._conn.execute(
-                f"SELECT * FROM tasks WHERE status IN ({placeholders}) ORDER BY task_id",
-                statuses,
-            ).fetchall()
+            rows = self._conn.execute(sql, params).fetchall()
         return [self._row_to_record(r) for r in rows]
 
-    def get_done(self) -> list[TaskRecord]:
+    def get_done(self, *, resolution: str | None = None) -> list[TaskRecord]:
+        sql = "SELECT * FROM tasks WHERE status = 'done'"
+        params: list[Any] = []
+        if resolution is not None:
+            sql += " AND resolution = ?"
+            params.append(resolution)
+        sql += " ORDER BY task_id"
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM tasks WHERE status = 'done' ORDER BY task_id"
-            ).fetchall()
+            rows = self._conn.execute(sql, params).fetchall()
         return [self._row_to_record(r) for r in rows]
 
     def get_failed(self, limit: int = 20) -> list[TaskRecord]:
