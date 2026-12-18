@@ -188,21 +188,148 @@ class ModelRegistry:
             return (path / record['filename']).expanduser().resolve()
         return None
 
-    def parse_h5(self, h5name, store_dir: bool = False):
-        """解析外部 HDF5 实体物理文件"""
+    def parse_h5(self, h5name, store_dir: bool = False, model_id: Optional[str] = None):
+        """解析外部 HDF5 实体物理文件，提取完整物理元数据与轴摘要"""
         import h5py
-        model = {}
-        h5name = Path(h5name).expanduser().resolve()
-        with h5py.File(h5name, 'r') as f:
-            model['id'] = f.attrs.get('id')
-            model['kind'] = f.attrs.get('kind', 'local')
+        import numpy as np
+        from .grid import _decode_attr, _decode_axis_names
+
+        def _py_scalar(v):
+            if isinstance(v, np.generic):
+                return v.item()
+            return v
+
+        h5path = Path(h5name).expanduser().resolve()
+        model: dict = {}
+        with h5py.File(h5path, 'r') as f:
+            if 'wave' not in f or 'flux_tensor' not in f or 'axis_names' not in f.attrs:
+                raise ValueError(f"{h5path} is not a valid SpecGrid HDF5 file (missing wave/flux_tensor/axis_names)")
+
+            raw_id = _decode_attr(f.attrs.get('id')) if 'id' in f.attrs else None
+            resolved_id = str(model_id or raw_id or h5path.stem)
+            raw_kind = _decode_attr(f.attrs.get('kind', 'local')) if 'kind' in f.attrs else 'local'
+            if raw_kind not in MODEL_SCHEMA['kind']['choices']:
+                raw_kind = 'local'
+
+            model['id'] = resolved_id
+            model['kind'] = str(raw_kind)
             model['status'] = 'available'
-            model['filename'] = h5name.name     
-            if model['kind'] == 'derived':
-                model['parent'] = f.attrs.get('parent')
+            model['filename'] = h5path.name
+            if model['kind'] == 'derived' and 'parent' in f.attrs:
+                model['parent'] = str(_decode_attr(f.attrs['parent']))
             if store_dir is True:
-                model['path'] = h5name.parent.as_posix()
+                model['path'] = h5path.parent.as_posix()
+
+            # 提取核心科学元数据到 registry，避免跨机注册丢失语义信息
+            meta: dict = {}
+            meta_keys = (
+                'source', 'archive', 'resolution', 'homepage', 'citations', 'reference',
+                'flux_scale', 'flux_units', 'flux_quantity', 'flux_kind', 'raw_flux_units',
+                'wavelength_units', 'wave_frame', 'wave_medium', 'wave_air_threshold_aa',
+                'wave_frame_note', 'wave_sampling', 'abundance_scale', 'fixed_parameters',
+                'n_nodes', 'n_valid', 'grid_hash', 'creation_date', 'format_version',
+            )
+            for key in meta_keys:
+                if key in f.attrs:
+                    meta[key] = _py_scalar(_decode_attr(f.attrs[key]))
+
+            if 'wave_frame' not in meta and 'wave_medium' in meta:
+                meta['wave_frame'] = meta['wave_medium']
+
+            # 波长范围与参数轴摘要（优先复用根属性，否则直接从数据集轻量读取首尾值）
+            if 'wave_range' in f.attrs:
+                meta['wave_range'] = _decode_attr(f.attrs['wave_range'])
+            else:
+                w = f['wave']
+                if w.shape and w.shape[0] > 0:
+                    meta['wave_range'] = [float(w[0]), float(w[-1])]
+
+            axis_names = list(_decode_axis_names(f.attrs['axis_names']))
+            meta['axis_names'] = axis_names
+            if 'axes_range' in f.attrs:
+                meta['axes_range'] = _decode_attr(f.attrs['axes_range'])
+            else:
+                axes_range = {}
+                for ax in axis_names:
+                    ax_path = f'axes/{ax}'
+                    if ax_path in f and f[ax_path].shape[0] > 0:
+                        arr = f[ax_path]
+                        axes_range[ax] = [float(arr[0]), float(arr[-1])]
+                if axes_range:
+                    meta['axes_range'] = axes_range
+
+            meta['shape'] = [int(d) for d in f['flux_tensor'].shape[:-1]]
+            meta['n_wave'] = int(f['wave'].shape[0])
+            model['metadata'] = meta
+            if 'grid_hash' in meta:
+                model['grid_hash'] = str(meta['grid_hash'])
         return model
+
+    def register_h5(
+        self,
+        h5path: Union[str, Path],
+        *,
+        model_id: Optional[str] = None,
+        copy_to_grid_dir: bool = False,
+        overwrite: bool = False,
+        autosave: bool = True,
+    ) -> dict:
+        """注册单个 SpecGrid HDF5 文件（支持原地注册或复制到默认 grid_PATH）。"""
+        import os
+        import shutil
+
+        src = Path(h5path).expanduser().resolve()
+        if not src.is_file():
+            raise FileNotFoundError(f"HDF5 file not found: {src}")
+
+        # 先校验并解析元数据
+        default_grid_dir = Path(config.grid_PATH).expanduser().resolve()
+        parsed = self.parse_h5(src, store_dir=True, model_id=model_id)
+        resolved_id = parsed['id']
+
+        if self.exists(resolved_id) and not overwrite:
+            raise ValueError(
+                f"Model ID '{resolved_id}' already exists in registry. "
+                "Pass overwrite=True or a different --model-id."
+            )
+
+        target = src
+        store_dir = src.parent != default_grid_dir
+        if copy_to_grid_dir:
+            default_grid_dir.mkdir(parents=True, exist_ok=True)
+            dest_name = f"{resolved_id}.h5" if model_id else src.name
+            target = (default_grid_dir / dest_name).resolve()
+            if target != src:
+                if target.exists() and not overwrite:
+                    raise FileExistsError(
+                        f"Target grid file already exists: {target} (pass overwrite=True)"
+                    )
+                tmp = target.with_name(target.name + '.tmp')
+                try:
+                    shutil.copy2(src, tmp)
+                    os.replace(tmp, target)
+                except Exception:
+                    tmp.unlink(missing_ok=True)
+                    raise
+            store_dir = False
+
+        record = self.parse_h5(target, store_dir=store_dir, model_id=resolved_id)
+        grid_hash = record.pop('grid_hash', None)
+
+        if self.exists(resolved_id):
+            updates = dict(record)
+            updates.pop('id', None)
+            self.update(resolved_id, updates, autosave=False)
+            if not store_dir and 'path' in self.data[resolved_id]:
+                self.data[resolved_id].pop('path', None)
+        else:
+            self.add(record, autosave=False)
+
+        if grid_hash:
+            self.data[resolved_id]['grid_hash'] = grid_hash
+        if autosave:
+            self.save()
+        return self.get(resolved_id)
 
     def add(self, model: dict, autosave=False):
         """添加新模型。若 ID 已存在则抛出异常。"""
@@ -325,28 +452,41 @@ class ModelRegistry:
             return copy.deepcopy([m for m in self.data.values() if m["kind"] == "alias" and m.get("target") == target_id])
         return copy.deepcopy([m for m in self.data.values() if m["kind"] == "alias"])
 
-    def scan(self, scan_dir, store_dir: bool = True):
+    def scan(self, scan_dir, store_dir: bool = True) -> List[str]:
         scan_dir = Path(scan_dir).expanduser().resolve()
-        candidates = list(scan_dir.rglob("*.h5")) + list(scan_dir.rglob("*.hdf5"))
+        candidates = sorted(list(scan_dir.rglob("*.h5")) + list(scan_dir.rglob("*.hdf5")))
+        registered: List[str] = []
         for h5_file in candidates:
-            # 扫描只针对物理实体模型
-            model = self.parse_h5(h5_file, store_dir=store_dir)
+            try:
+                model = self.parse_h5(h5_file, store_dir=store_dir)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Skipping %s during scan: %s", h5_file, exc)
+                continue
             model_id = model['id']
+            grid_hash = model.pop('grid_hash', None)
             if not self.exists(model_id):
                 self.add(model)
                 logger.info("Scanned and registered new local model: %s", model_id)
             else:
-                self.update(model_id, model)
+                updates = dict(model)
+                updates.pop('id', None)
+                self.update(model_id, updates)
                 logger.info("Scanned and updated local model: %s", model_id)
+            if grid_hash:
+                self.data[model_id]['grid_hash'] = grid_hash
+            registered.append(model_id)
         self.save()
+        return registered
 
-    def scan_default_dirs(self):
+    def scan_default_dirs(self) -> List[str]:
+        found: List[str] = []
         for scan_dir in [
             config.cache_PATH,
             config.grid_PATH,
         ]:
             if Path(scan_dir).expanduser().resolve().exists():
-                self.scan(scan_dir, store_dir=False)
+                found.extend(self.scan(scan_dir, store_dir=False))
+        return found
 
     def add_remote(self, model_id: str, url: str, metadata: dict = None):
         self.add({

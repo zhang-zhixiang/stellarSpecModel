@@ -216,7 +216,9 @@ ssm status bosz2024
 ssm export-aria2 phoenix -o todo.aria2
 ssm build phoenix --register   # defaults output to ~/.stellarSpecModel/grid_data/<model_id>.h5
 
-# Model registry commands
+# Model registry commands (including cross-machine registration of copied .h5 grids)
+ssm register ./phoenix_R10000.h5 --copy --model-id phoenix_R10000
+ssm register --scan
 ssm list
 ssm info <model_id>
 

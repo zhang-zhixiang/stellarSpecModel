@@ -993,6 +993,27 @@ def build_grid(
             h5.attrs["axis_names"] = [str(n) for n in axis_names]
             h5.attrs["format_version"] = 2
 
+            wave_range_meta = [float(target_wave[0]), float(target_wave[-1])]
+            axes_range_meta = {
+                k: [float(axes[k][0]), float(axes[k][-1])] for k in axis_names
+            }
+            grid_hash = hashlib.sha256(
+                json.dumps(
+                    {
+                        "source": src_meta.name,
+                        "resolution": res_tag,
+                        "axis_names": axis_names,
+                        "axes": {k: [round(float(v), 6) for v in axes[k]] for k in axis_names},
+                        "wave_range": [round(wave_range_meta[0], 6), round(wave_range_meta[1], 6)],
+                        "n_wave": n_wave,
+                        "n_valid": int(valid_mask.sum()),
+                        "fixed_parameters": fixed_params,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+
             metadata = {
                 "id": grid_id,
                 "kind": "archive",
@@ -1012,12 +1033,15 @@ def build_grid(
                 "wave_frame": src_meta.wave_frame,
                 "wave_air_threshold_aa": src_meta.wave_air_threshold_aa,
                 "wave_frame_note": src_meta.wave_frame_note,
-                "abundance_scale": src_meta.abundance_scale,
                 "wave_sampling": _detect_sampling(target_wave),
+                "wave_range": wave_range_meta,
+                "axes_range": axes_range_meta,
+                "abundance_scale": src_meta.abundance_scale,
                 "storage": "dense",
                 "fixed_parameters": fixed_params,
                 "n_nodes": int(valid_mask.size),
                 "n_valid": int(valid_mask.sum()),
+                "grid_hash": grid_hash,
                 "is_derived": False,
                 "creation_date": datetime.datetime.now().isoformat(),
             }
@@ -1056,34 +1080,6 @@ def _register_grid(grid_id: str, target: Path, src_meta: SourceMeta, res_tag: st
         from .. import registry
 
         reg = registry.get_registry()
-        meta_payload = {
-            "source": src_meta.name,
-            "resolution": res_tag,
-            "homepage": src_meta.homepage,
-            "citations": list(src_meta.citations),
-            "flux_units": src_meta.flux_units,
-            "wavelength_units": src_meta.wavelength_units,
-            "wave_frame": src_meta.wave_frame,
-        }
-        if reg.exists(grid_id):
-            reg.update(
-                grid_id,
-                {
-                    "status": "available",
-                    "filename": target.name,
-                    "path": str(target.parent),
-                    "metadata": meta_payload,
-                },
-            )
-        else:
-            reg.add_archive(
-                model_id=grid_id,
-                filename=target.name,
-                metadata=meta_payload,
-                archive=src_meta.name,
-                release=res_tag,
-            )
-            reg.update(grid_id, {"path": str(target.parent)})
-        reg.save()
+        reg.register_h5(target, model_id=grid_id, overwrite=True, autosave=True)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Could not register %s in ModelRegistry: %s", grid_id, exc)

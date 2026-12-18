@@ -257,6 +257,62 @@ def cmd_list(args) -> int:
     return 0
 
 
+def cmd_register(args) -> int:
+    from . import registry
+
+    reg = registry.get_registry()
+    if args.scan:
+        ids = reg.scan_default_dirs()
+        if args.json:
+            print(json.dumps({"registered": ids}, indent=2))
+        else:
+            print(f"Scanned default directories; registered/updated {len(ids)} model(s): {', '.join(ids) or '(none)'}")
+        return 0
+
+    if not args.path:
+        raise SelectionError("Provide an HDF5 file/directory path, or pass --scan.")
+
+    target = Path(args.path).expanduser().resolve()
+    if target.is_dir():
+        if args.model_id:
+            raise SelectionError("--model-id can only be used when registering a single HDF5 file.")
+        if args.copy:
+            candidates = sorted(list(target.rglob("*.h5")) + list(target.rglob("*.hdf5")))
+            ids = []
+            for h5_file in candidates:
+                try:
+                    rec = reg.register_h5(h5_file, copy_to_grid_dir=True, overwrite=args.overwrite)
+                    ids.append(rec["id"])
+                except ValueError:
+                    continue
+        else:
+            ids = reg.scan(target, store_dir=True)
+        if args.json:
+            print(json.dumps({"registered": ids}, indent=2))
+        else:
+            print(f"Registered {len(ids)} model(s) from {target}: {', '.join(ids) or '(none)'}")
+        return 0
+
+    rec = reg.register_h5(
+        target,
+        model_id=args.model_id,
+        copy_to_grid_dir=args.copy,
+        overwrite=args.overwrite,
+    )
+    if args.json:
+        print(json.dumps(rec, indent=2, default=str))
+    else:
+        resolved_path = reg.get_absolute_path(rec["id"])
+        meta = rec.get("metadata") or {}
+        print(f"Registered model '{rec['id']}' -> {resolved_path}")
+        if meta:
+            print(
+                f"  shape={meta.get('shape')} wave_range={meta.get('wave_range')} "
+                f"wave_frame={meta.get('wave_frame', '-')} flux_units={meta.get('flux_units', '-')}"
+            )
+    return 0
+
+
 def cmd_info(args) -> int:
     from .specmodel import SpecModel
     model = SpecModel.get(args.model_id, lazy=True)
@@ -349,6 +405,16 @@ def generate_completion(shell: str, parser: argparse.ArgumentParser | None = Non
                     f'            fi\n'
                     f'            ;;'
                 )
+            elif cmd == "register":
+                cases.append(
+                    '        register)\n'
+                    '            if [[ "${cur}" == -* ]]; then\n'
+                    f'                COMPREPLY=( $(compgen -W "{opts_str}" -- "${{cur}}") )\n'
+                    '            elif [[ ${COMP_CWORD} -eq 2 ]]; then\n'
+                    '                COMPREPLY=( $(compgen -f -- "${cur}") )\n'
+                    '            fi\n'
+                    '            ;;'
+                )
             elif cmd == "completion":
                 cases.append(
                     '        completion)\n'
@@ -431,6 +497,16 @@ def generate_completion(shell: str, parser: argparse.ArgumentParser | None = Non
                     f'                _alternative "sources:spectral source:({srcs_str})" "directories:directory:_files -/"\n'
                     f'            fi\n'
                     f'            ;;'
+                )
+            elif cmd == "register":
+                cases.append(
+                    '        register)\n'
+                    '            if [[ "${cur}" == -* ]]; then\n'
+                    f'                _values "options" {opts_str}\n'
+                    '            elif (( CURRENT == 3 )); then\n'
+                    '                _files\n'
+                    '            fi\n'
+                    '            ;;'
                 )
             elif cmd == "completion":
                 cases.append(
@@ -569,6 +645,15 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("list", help="list grids in the model registry")
     p.add_argument("--kind", default=None)
     p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("register", help="register an existing HDF5 grid (file, directory, or --scan)")
+    p.add_argument("path", nargs="?", default=None, help="HDF5 file or directory to register")
+    p.add_argument("--scan", action="store_true", help="scan default grid_data/ and cache/ directories")
+    p.add_argument("--model-id", default=None, help="custom model ID (single file only)")
+    p.add_argument("--copy", action="store_true", help=f"copy .h5 into {config.grid_PATH}")
+    p.add_argument("--overwrite", action="store_true", help="overwrite an existing model ID or file")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_register)
 
     p = sub.add_parser("info", help="show metadata of a registered grid")
     p.add_argument("model_id")

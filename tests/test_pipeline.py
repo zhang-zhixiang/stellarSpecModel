@@ -169,6 +169,9 @@ def test_streaming_keep_raw_false_and_hdf5_build(mock_server, tmp_path):
     assert model.grid.axis_names == ("teff", "logg", "feh")
     assert model.grid.metadata["fixed_parameters"] == {"alpha": 0.0}
     assert model.grid.metadata["wave_frame_note"].startswith("Vacuum")
+    assert len(model.grid.metadata["grid_hash"]) == 64
+    assert model.grid.metadata["wave_range"][0] >= 4000.0
+    assert model.grid.metadata["axes_range"]["teff"] == [5000.0, 6000.0]
     assert model.wave[0] >= 4000.0 and model.wave[-1] <= 8000.0
 
     # Interpolated flux at an exact grid node matches physical scale (~1e7 erg/s/cm2/AA)
