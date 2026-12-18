@@ -1,6 +1,7 @@
 import datetime
 import json
 import os
+import weakref
 from pathlib import Path
 
 import h5py
@@ -8,6 +9,15 @@ import numpy as np
 
 _JSON_PREFIX = "json:"
 _SUPPORTED_FLUX_SCALES = ("log10",)
+
+
+def _close_h5_file(h5_file) -> None:
+    """Safely close an h5py.File handle (used by ``close()`` and ``weakref.finalize``)."""
+    try:
+        if h5_file is not None and getattr(h5_file, "id", None) and h5_file.id.valid:
+            h5_file.close()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _encode_attr(value):
@@ -71,6 +81,11 @@ class SpecGrid:
         self.flux_tensor = flux_tensor
 
         self._h5_file = h5_file
+        self._finalizer = (
+            weakref.finalize(self, _close_h5_file, h5_file)
+            if h5_file is not None
+            else None
+        )
 
         if valid_mask is not None:
             self.valid_mask = np.asarray(valid_mask)
@@ -237,8 +252,13 @@ class SpecGrid:
             group.create_dataset(key, data=array)
 
     def close(self):
-        if getattr(self, '_h5_file', None) is not None:
-            self._h5_file.close()
+        finalizer = getattr(self, '_finalizer', None)
+        if finalizer is not None:
+            finalizer()
+            self._finalizer = None
+        h5_file = getattr(self, '_h5_file', None)
+        if h5_file is not None:
+            _close_h5_file(h5_file)
             self._h5_file = None
 
     def __enter__(self):

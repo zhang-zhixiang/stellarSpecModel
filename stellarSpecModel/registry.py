@@ -7,6 +7,7 @@ It manages official remote models, downloaded local models, derived subsets, and
 
 import json
 import copy
+import os
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Optional, Union
@@ -142,16 +143,25 @@ class ModelRegistry:
                 logger.error("Failed to load user registry: %s", e)
 
     def save(self):
-        """将合并后的变更写回 user_registry.json"""
+        """将合并后的变更原子写回 user_registry.json"""
         self.user_registry_file.parent.mkdir(parents=True, exist_ok=True)
         priority = {"official": 0, "archive": 1, "local": 1, "derived": 2, "alias": 3}
         output_models = sorted(
             self.data.values(),
             key=lambda x: (priority.get(x["kind"], 99), x.get('id', ''))
         )
-        
-        with open(self.user_registry_file, "w", encoding="utf-8") as f:
-            json.dump({"models": output_models}, f, indent=4, ensure_ascii=False)
+
+        tmp_file = self.user_registry_file.with_name(self.user_registry_file.name + ".tmp")
+        try:
+            with open(tmp_file, "w", encoding="utf-8") as f:
+                json.dump({"models": output_models}, f, indent=4, ensure_ascii=False)
+            os.replace(tmp_file, self.user_registry_file)
+        except Exception:
+            try:
+                tmp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def exists(self, model_id: str) -> bool:
         return model_id in self.data
@@ -416,23 +426,39 @@ class ModelRegistry:
                 self.remove(mid)
         return to_remove
 
-    def refresh_status(self):
-        """全局同步刷新每个模型的实际存在状态"""
+    def refresh_status(self, *, save: bool = True):
+        """全局同步刷新每个模型的实际存在状态。
+
+        仅在状态确实发生变化且 ``save=True`` 时才尝试写回磁盘；若用户目录只读则降级告警。
+        """
+        changed = False
         for mid, record in self.data.items():
             if record['kind'] == 'alias':
                 continue
+            old_status = record.get('status')
             absfname = self.get_absolute_path(mid)
             if absfname is None or not absfname.is_file():
                 if record['kind'] == 'official':
                     if "filename" in record:
-                        record["status"] = "missing"
+                        new_status = "missing"
                     else:
-                        record['status'] = 'remote'
+                        new_status = 'remote'
                 else:
-                    record['status'] = 'missing'
+                    new_status = 'missing'
             else:
-                record['status'] = "available"
-        self.save()
+                new_status = "available"
+            if new_status != old_status:
+                record['status'] = new_status
+                changed = True
+        if save and changed:
+            try:
+                self.save()
+            except OSError as exc:
+                logger.warning(
+                    "Could not persist refreshed registry status to %s: %s",
+                    self.user_registry_file,
+                    exc,
+                )
 
     def list_all_models(self) -> List[dict]:
         """返回所有模型"""

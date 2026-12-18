@@ -68,9 +68,9 @@ class SpecModel:
                      如果不传，则列出全部模型。
         :return: 包含模型信息的字典列表。
         """
-        # 每次列出前，刷新一下底层物理文件的真实存在状态
+        # 每次列出前，仅在内存中刷新底层物理文件的真实存在状态（只读，不强制写盘）
         reg = _get_registry()
-        reg.refresh_status()
+        reg.refresh_status(save=False)
         
         if kind:
             valid_kinds = ["official", "local", "derived", "alias", "archive"]
@@ -877,6 +877,16 @@ class SpecModel:
             )
 
         return 10**interpolated_flux
+
+    def close(self):
+        """Close the underlying HDF5 file handle if the grid was lazy-loaded."""
+        self.grid.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
 
     @property
     def metadata(self):

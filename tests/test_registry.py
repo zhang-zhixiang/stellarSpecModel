@@ -103,3 +103,39 @@ def test_cli_register_file_and_scan(tiny_grid, isolated_registry, isolated_paths
     scan_out = json.loads(capsys.readouterr().out)
     assert "dropped_grid" in scan_out["registered"]
     assert isolated_registry.exists("dropped_grid")
+
+
+def test_list_models_and_refresh_status_safe_on_readonly_home(
+    isolated_registry, monkeypatch
+):
+    from stellarSpecModel.specmodel import SpecModel
+
+    # Ensure user_registry.json does not exist yet
+    reg_file = isolated_registry.user_registry_file
+    assert not reg_file.exists()
+
+    # list_models() is strictly read-only and must not create user_registry.json
+    models = SpecModel.list_models()
+    assert isinstance(models, list)
+    assert not reg_file.exists()
+
+    # Add a fake local model whose file doesn't exist, then simulate read-only filesystem on save()
+    isolated_registry.add(
+        {"id": "ghost_model", "kind": "local", "status": "available", "filename": "missing.h5"},
+        autosave=False,
+    )
+
+    def _deny_write():
+        raise PermissionError("Read-only filesystem")
+
+    monkeypatch.setattr(isolated_registry, "save", _deny_write)
+
+    # list_models() succeeds and updates in-memory status to missing without touching disk
+    listed = SpecModel.list_models()
+    ghost = next(m for m in listed if m["id"] == "ghost_model")
+    assert ghost["status"] == "missing"
+
+    # Explicit refresh_status(save=True) also degrades gracefully on PermissionError
+    isolated_registry.data["ghost_model"]["status"] = "available"
+    isolated_registry.refresh_status(save=True)
+    assert isolated_registry.data["ghost_model"]["status"] == "missing"

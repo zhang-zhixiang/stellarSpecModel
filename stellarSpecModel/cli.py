@@ -350,16 +350,15 @@ def cmd_register(args) -> int:
 
 def cmd_info(args) -> int:
     from .specmodel import SpecModel
-    model = SpecModel.get(args.model_id, lazy=True)
-    meta = model.metadata
-    if args.json:
-        print(json.dumps(meta, indent=2, default=str))
-    else:
-        for key in sorted(meta):
-            print(f"{key:<22}: {meta[key]}")
-        print(f"{'shape':<22}: {tuple(model.grid.shape)}")
-        print(f"{'n_wave':<22}: {model.grid.n_wave}")
-    model.grid.close()
+    with SpecModel.get(args.model_id, lazy=True) as model:
+        meta = model.metadata
+        if args.json:
+            print(json.dumps(meta, indent=2, default=str))
+        else:
+            for key in sorted(meta):
+                print(f"{key:<22}: {meta[key]}")
+            print(f"{'shape':<22}: {tuple(model.grid.shape)}")
+            print(f"{'n_wave':<22}: {model.grid.n_wave}")
     return 0
 
 

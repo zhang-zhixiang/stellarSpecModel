@@ -49,6 +49,29 @@ def test_lazy_load_keeps_handle_open(tiny_grid, tmp_path):
     assert loaded._h5_file is None
 
 
+def test_lazy_specgrid_gc_finalizer_and_specmodel_context_manager(tiny_grid, tmp_path):
+    import gc
+
+    path = tmp_path / 'grid.h5'
+    tiny_grid.to_hdf5(path)
+
+    # 1. SpecModel context manager closes handle cleanly and close() is idempotent
+    with SpecModel.load(path, lazy=True) as model:
+        h5_handle = model.grid._h5_file
+        assert h5_handle is not None and h5_handle.id.valid
+    assert not h5_handle.id.valid
+    assert model.grid._h5_file is None
+    model.close()  # idempotent
+
+    # 2. Dropping a lazy SpecGrid without calling close() still closes the HDF5 handle via weakref.finalize
+    grid = SpecGrid.from_hdf5(path, lazy=True)
+    h5_handle2 = grid._h5_file
+    assert h5_handle2 is not None and h5_handle2.id.valid
+    del grid
+    gc.collect()
+    assert not h5_handle2.id.valid
+
+
 def test_v1_reader_can_read_v2_file(tiny_grid, tmp_path):
     path = tmp_path / 'grid.h5'
     tiny_grid.to_hdf5(path)
