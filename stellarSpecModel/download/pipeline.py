@@ -32,7 +32,7 @@ from .fetcher import (
     format_bytes,
     format_rate,
 )
-from .sources import GridSource, SourceMeta, TaskItem, get_source
+from .sources import GridSource, SourceMeta, TaskItem, get_source, params_match
 from .state import TaskQueue, TaskRecord
 
 logger = logging.getLogger(__name__)
@@ -296,6 +296,23 @@ def default_save_dir(source_name: str, resolution: str | None = None) -> Path:
     return base.resolve()
 
 
+def _merge_filters(
+    prev: Mapping[str, Sequence[float]] | None,
+    curr: Mapping[str, tuple[float, float]],
+    *,
+    has_existing_tasks: bool,
+) -> dict[str, list[float]]:
+    """Compute the bounding union of filters across incremental downloads in the same save_dir."""
+    if not has_existing_tasks or prev is None:
+        return {k: [float(v[0]), float(v[1])] for k, v in curr.items()}
+    merged: dict[str, list[float]] = {}
+    for k in set(prev.keys()) & set(curr.keys()):
+        p_lo, p_hi = float(prev[k][0]), float(prev[k][1])
+        c_lo, c_hi = float(curr[k][0]), float(curr[k][1])
+        merged[k] = [min(p_lo, c_lo), max(p_hi, c_hi)]
+    return merged
+
+
 def _post_process_fingerprint(
     *,
     pp_config: PostProcessConfig | None,
@@ -509,7 +526,6 @@ def download_grid(
             if (
                 streaming_process
                 and tw_file.is_file()
-                and existing_meta.get("post_process") is not None
                 and existing_meta.get("post_process") != pp_desc
             ):
                 raise SelectionError(
@@ -525,6 +541,11 @@ def download_grid(
                 filters, res_tag, fetcher, meta_dir, refresh=refresh_index
             )
             queue.upsert_tasks(items, meta.name)
+            merged_filters = _merge_filters(
+                existing_meta.get("filters"),
+                filters,
+                has_existing_tasks=(existing_counts["total"] > 0),
+            )
             queue.set_meta({
                 "source": meta.name,
                 "display_name": meta.display_name,
@@ -540,7 +561,7 @@ def download_grid(
                 "flux_units": meta.flux_units,
                 "wavelength_units": meta.wavelength_units,
                 "abundance_scale": meta.abundance_scale,
-                "filters": {k: list(v) for k, v in filters.items()},
+                "filters": merged_filters,
                 "keep_raw": bool(keep_raw),
                 "post_process": pp_desc,
             })
@@ -748,6 +769,8 @@ def download_grid(
                 overwrite=True,
                 wave_range=None if streaming_process else (pp_config.wave_range if pp_config else None),
                 resample=None if streaming_process else (pp_config.resample if pp_config else None),
+                zero_policy=pp_config.zero_policy if pp_config else "floor",
+                dtype=pp_config.dtype if pp_config else "float32",
                 progress=progress,
             )
 
@@ -798,7 +821,10 @@ def export_aria2(
 
     with TaskQueue(db_path) as queue:
         run_meta = queue.get_meta()
-        unfinished = queue.get_unfinished(include_failed=include_failed)
+        unfinished = queue.get_unfinished(
+            include_failed=include_failed,
+            resolution=run_meta.get("resolution"),
+        )
 
     lines: list[str] = []
 
@@ -846,6 +872,7 @@ def build_grid(
     register: bool = False,
     model_id: str | None = None,
     overwrite: bool = False,
+    filters: Mapping[str, tuple[float, float]] | None = None,
     wave_range: tuple[float, float] | None = None,
     resample: Mapping[str, Any] | WaveSpec | None = None,
     zero_policy: Literal["floor", "nan"] = "floor",
@@ -894,6 +921,20 @@ def build_grid(
         k: (float(v[0]), float(v[1]))
         for k, v in (run_meta.get("filters") or {}).items()
     }
+    explicit_src_filters: dict[str, tuple[float, float]] | None = None
+    explicit_canon_filters: dict[str, tuple[float, float]] | None = None
+    if filters is not None:
+        explicit_src_filters = {}
+        explicit_canon_filters = {}
+        for k, v in filters.items():
+            rng = _normalize_range(v, k)
+            if rng is None:
+                continue
+            src_k = "mh" if k == "feh" else k
+            canon_k = "feh" if k == "mh" else k
+            explicit_src_filters[src_k] = rng
+            explicit_canon_filters[canon_k] = rng
+    active_raw_filters = explicit_src_filters if explicit_src_filters is not None else saved_filters
 
     # Gather spectrum references: either lightweight processed .npy files or raw files
     tw_file = save_path / "processed" / "target_wave.npy"
@@ -935,8 +976,12 @@ def build_grid(
         for rec in done_records:
             for pe in rec.processed_entries:
                 npy_path = save_path / pe["path"]
-                if npy_path.is_file():
-                    entries.append((_canonicalize_params(pe["params"]), npy_path, None))
+                if not npy_path.is_file():
+                    continue
+                cparams = _canonicalize_params(pe["params"])
+                if explicit_canon_filters is not None and not params_match(cparams, explicit_canon_filters):
+                    continue
+                entries.append((cparams, npy_path, None))
     else:
         # Read from raw files (single-threaded)
         shared_dir = save_path / "shared"
@@ -967,7 +1012,7 @@ def build_grid(
         ) -> tuple[list[dict[str, float]], np.ndarray | None]:
             if hasattr(src, "inspect_file"):
                 return src.inspect_file(
-                    raw_path, item, shared_wave, filters=saved_filters, need_wave=need_wave
+                    raw_path, item, shared_wave, filters=active_raw_filters, need_wave=need_wave
                 )
             if item.extra.get("multi_spectrum") != "true":
                 if not need_wave:
@@ -975,7 +1020,7 @@ def build_grid(
                 if shared_wave is not None:
                     return [dict(item.params)], shared_wave
                 first = next(
-                    iter(src.iter_spectra(raw_path, item, shared_wave, filters=saved_filters)),
+                    iter(src.iter_spectra(raw_path, item, shared_wave, filters=active_raw_filters)),
                     None,
                 )
                 if first is None:
@@ -985,7 +1030,7 @@ def build_grid(
             params_list: list[dict[str, float]] = []
             wave_out: np.ndarray | None = None
             for spec_params, wave, _flux in src.iter_spectra(
-                raw_path, item, shared_wave, filters=saved_filters
+                raw_path, item, shared_wave, filters=active_raw_filters
             ):
                 if wave_out is None and need_wave:
                     wave_out = wave
@@ -1010,7 +1055,10 @@ def build_grid(
                     )
                     target_wave = tw if tw is not None else np.asarray(wave, dtype=np.float64)
                 for spec_params in params_list:
-                    entries.append((_canonicalize_params(spec_params), None, (rec, raw_path)))
+                    cparams = _canonicalize_params(spec_params)
+                    if explicit_canon_filters is not None and not params_match(cparams, explicit_canon_filters):
+                        continue
+                    entries.append((cparams, None, (rec, raw_path)))
         finally:
             if scan_bar is not None:
                 scan_bar.close()
@@ -1155,9 +1203,11 @@ def build_grid(
                     seen_files.add(raw_path)
                     item = _record_to_item(rec)
                     for spec_params, wave, flux in src.iter_spectra(
-                        raw_path, item, shared_wave, filters=saved_filters
+                        raw_path, item, shared_wave, filters=active_raw_filters
                     ):
                         cparams = _canonicalize_params(spec_params)
+                        if explicit_canon_filters is not None and not params_match(cparams, explicit_canon_filters):
+                            continue
                         idx = tuple(index_maps[k][_canonical_axis_key(cparams[k])] for k in axis_names)
                         if not _record_index(idx, cparams):
                             if write_bar is not None:

@@ -461,3 +461,113 @@ def test_export_aria2_validates_save_dir_and_includes_shared_wave(tmp_path):
     text2 = manifest2.read_text(encoding="utf-8")
     assert "bosz2024_wave_r50000.txt" not in text2
     assert "r50000/m+0.00/spec.txt.gz" in text2
+
+    # Unfinished tasks from a different resolution in a legacy flat queue must be excluded
+    with TaskQueue(save_dir / "download_state.sqlite3") as q:
+        q.upsert_tasks(
+            [
+                TaskItem(
+                    task_id="r10000/m+0.00/other.txt.gz",
+                    url="https://archive.stsci.edu/hlsps/bosz/bosz2024/r10000/m+0.00/other.txt.gz",
+                    filename="r10000/m+0.00/other.txt.gz",
+                    params={"teff": 5750.0, "logg": 4.5, "mh": 0.0},
+                    resolution="r10000",
+                )
+            ],
+            source="bosz2024",
+        )
+    text3 = export_aria2(save_dir).read_text(encoding="utf-8")
+    assert "r50000/m+0.00/spec.txt.gz" in text3
+    assert "r10000/m+0.00/other.txt.gz" not in text3
+
+
+def test_incremental_download_merges_filters_forwards_dtype_and_guards_legacy_post_process(
+    mock_server, tmp_path
+):
+    from stellarSpecModel.download.sources import params_match
+    from stellarSpecModel.excepts import SelectionError
+
+    base_url, _ = mock_server
+
+    class _FilteringFakeSource(_FakeSource):
+        def list_items(self, filters, resolution, fetcher, meta_dir, *, refresh=False):
+            return [
+                it
+                for it in super().list_items(filters, resolution, fetcher, meta_dir, refresh=refresh)
+                if params_match(it.params, filters)
+            ]
+
+    src = _FilteringFakeSource(base_url)
+    save_dir = tmp_path / "inc_run"
+
+    # Run 1: mh=-1.0 with float64 post_process -> build_hdf5 must preserve float64 dtype
+    pp = PostProcessConfig(
+        wave_range=(4000.0, 8000.0),
+        resample={"method": "log", "step": 1e-2},
+        dtype="float64",
+        zero_policy="nan",
+    )
+    s1 = download_grid(
+        src,
+        save_dir,
+        teff=(5000, 6000),
+        logg=(4.0, 4.5),
+        mh=(-1.0, -1.0),
+        keep_raw=False,
+        post_process=pp,
+        build_hdf5=tmp_path / "run1.h5",
+        workers=2,
+        progress=False,
+    )
+    assert s1.total == 4 and s1.done == 4
+    g1 = SpecGrid.from_hdf5(s1.hdf5_path, lazy=False)
+    assert g1.flux_tensor.dtype == np.float64
+    assert g1.metadata["fixed_parameters"]["feh"] == -1.0
+
+    # Run 2: incrementally add mh=0.0 into the same save_dir -> filters merge to [-1.0, 0.0]
+    s2 = download_grid(
+        src,
+        save_dir,
+        teff=(5000, 6000),
+        logg=(4.0, 4.5),
+        mh=(0.0, 0.0),
+        keep_raw=False,
+        post_process=pp,
+        build_hdf5=tmp_path / "merged.h5",
+        workers=2,
+        progress=False,
+    )
+    assert s2.total == 4 and s2.done == 4
+    with TaskQueue(save_dir / "download_state.sqlite3") as q:
+        assert q.get_meta()["filters"]["mh"] == [-1.0, 0.0]
+
+    g_merged = SpecGrid.from_hdf5(s2.hdf5_path, lazy=False)
+    assert g_merged.shape == (2, 2, 2)
+    assert g_merged.flux_tensor.dtype == np.float64
+    np.testing.assert_allclose(g_merged.axes["feh"], [-1.0, 0.0])
+
+    # Explicit filters on build_grid() narrows processed entries cleanly
+    sub_h5 = build_grid(
+        save_dir,
+        tmp_path / "sub_only_zero.h5",
+        filters={"feh": (0.0, 0.0)},
+        progress=False,
+    )
+    g_sub = SpecGrid.from_hdf5(sub_h5, lazy=False)
+    assert g_sub.axis_names == ("teff", "logg")
+    assert g_sub.metadata["fixed_parameters"]["feh"] == 0.0
+
+    # Legacy directory with target_wave.npy but missing post_process meta must still be guarded
+    with TaskQueue(save_dir / "download_state.sqlite3") as q:
+        q.set_meta({"post_process": None})
+    with pytest.raises(SelectionError, match="conflicts with requested post_process"):
+        download_grid(
+            src,
+            save_dir,
+            teff=(5000, 6000),
+            logg=(4.0, 4.5),
+            mh=(0.0, 0.0),
+            keep_raw=False,
+            post_process=pp,
+            progress=False,
+        )
