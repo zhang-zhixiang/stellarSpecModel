@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import io
 import os
 import re
 from pathlib import Path
@@ -236,26 +237,27 @@ class BOSZ2024Source:
     ) -> Iterator[tuple[dict[str, float], np.ndarray, np.ndarray]]:
         product = item.extra.get("product", "resam")
         try:
-            with gzip.open(raw_path, "rt", encoding="ascii", errors="replace") as fh:
-                data = np.loadtxt(fh, dtype=np.float64)
+            with gzip.open(raw_path, "rb") as fh:
+                raw_bytes = fh.read()
+            if product == "resam":
+                if shared_wave is None:
+                    raise ParseError("BOSZ 2024 resam spectrum requires shared wavelength grid")
+                col0 = np.loadtxt(io.BytesIO(raw_bytes), usecols=(0,), dtype=np.float64)
+                if col0.ndim != 1 or col0.size != shared_wave.size:
+                    raise ParseError(
+                        f"{raw_path}: {col0.size} rows != wavelength length {shared_wave.size}"
+                    )
+                wave = shared_wave
+                flux = 4.0 * np.pi * col0
+            else:
+                data = np.loadtxt(io.BytesIO(raw_bytes), usecols=(0, 1), dtype=np.float64)
+                if data.ndim != 2 or data.shape[1] != 2:
+                    raise ParseError(f"Unexpected BOSZ 2024 rorig column count in {raw_path}")
+                wave = data[:, 0]
+                flux = 4.0 * np.pi * data[:, 1]
+        except ParseError:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise ParseError(f"Failed to parse BOSZ 2024 spectrum {raw_path}: {exc}") from exc
-
-        if product == "resam":
-            if shared_wave is None:
-                raise ParseError("BOSZ 2024 resam spectrum requires shared wavelength grid")
-            if data.ndim != 2 or data.shape[1] < 2:
-                raise ParseError(f"Unexpected BOSZ 2024 resam column count in {raw_path}")
-            if data.shape[0] != shared_wave.size:
-                raise ParseError(
-                    f"{raw_path}: {data.shape[0]} rows != wavelength length {shared_wave.size}"
-                )
-            wave = shared_wave
-            flux = 4.0 * np.pi * data[:, 0]
-        else:
-            if data.ndim != 2 or data.shape[1] < 3:
-                raise ParseError(f"Unexpected BOSZ 2024 rorig column count in {raw_path}")
-            wave = data[:, 0]
-            flux = 4.0 * np.pi * data[:, 1]
 
         yield dict(item.params), wave, flux

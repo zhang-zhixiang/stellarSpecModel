@@ -598,3 +598,81 @@ def test_incremental_download_merges_filters_forwards_dtype_and_guards_legacy_po
             post_process=pp,
             progress=False,
         )
+
+
+def test_build_grid_multiprocess_bosz2017_matches_serial_and_compression_options(tmp_path):
+    """Multiprocess build_grid(workers=2) must match serial workers=1 bit-for-bit and support lzf/none."""
+    import bz2
+
+    save_dir = tmp_path / "bosz17_raw"
+    raw_dir = save_dir / "raw" / "insbroad_050000"
+    raw_dir.mkdir(parents=True)
+
+    wave = np.linspace(4500.0, 5500.0, 50)
+    tasks: list[TaskItem] = []
+    for teff in (5000.0, 6000.0):
+        for logg in (4.0, 4.5):
+            rel = f"insbroad_050000/amp00cp00op00t{int(teff)}g{int(logg*10)}v20modrt0b50000rs.asc.bz2"
+            fpath = save_dir / "raw" / rel
+            fpath.parent.mkdir(parents=True, exist_ok=True)
+            col1 = (teff + logg * 100.0) * (1.0 + 0.05 * np.sin(wave / 200.0))
+            with bz2.open(fpath, "wt", encoding="ascii") as fh:
+                for w, f in zip(wave, col1):
+                    fh.write(f"{w:.4f} {f:.6e} {f * 1.1:.6e}\n")
+            tasks.append(
+                TaskItem(
+                    task_id=rel,
+                    url=f"https://example.org/{rel}",
+                    filename=rel,
+                    params={"teff": teff, "logg": logg, "mh": 0.0, "cm": 0.0, "alpha": 0.0, "vmicro": 2.0},
+                    resolution="insbroad_050000",
+                )
+            )
+
+    with TaskQueue(save_dir / "download_state.sqlite3") as q:
+        q.set_meta({"source": "bosz2017", "resolution": "insbroad_050000"})
+        q.upsert_tasks(tasks, source="bosz2017")
+        for t in tasks:
+            q.mark_done(t.task_id, raw_path=f"raw/{t.filename}")
+
+    h5_serial = build_grid(
+        save_dir,
+        tmp_path / "serial.h5",
+        wave_range=(4600.0, 5400.0),
+        resample={"method": "log", "resolution": 100},
+        workers=1,
+        compression="gzip",
+        compression_level=1,
+        progress=False,
+    )
+    h5_parallel = build_grid(
+        save_dir,
+        tmp_path / "parallel.h5",
+        wave_range=(4600.0, 5400.0),
+        resample={"method": "log", "resolution": 100},
+        workers=2,
+        compression="lzf",
+        progress=False,
+    )
+    h5_none = build_grid(
+        save_dir,
+        tmp_path / "none.h5",
+        workers=2,
+        compression="none",
+        progress=False,
+    )
+
+    g1 = SpecGrid.from_hdf5(h5_serial, lazy=False)
+    g2 = SpecGrid.from_hdf5(h5_parallel, lazy=False)
+    np.testing.assert_array_equal(g1.wave, g2.wave)
+    assert np.array_equal(g1.flux_tensor, g2.flux_tensor, equal_nan=True)
+    assert np.array_equal(g1.valid_mask, g2.valid_mask)
+    assert np.all(g1.valid_mask)
+
+    with h5py.File(h5_serial, "r") as f:
+        assert f["flux_tensor"].compression == "gzip"
+        assert f["flux_tensor"].compression_opts == 1
+    with h5py.File(h5_parallel, "r") as f:
+        assert f["flux_tensor"].compression == "lzf"
+    with h5py.File(h5_none, "r") as f:
+        assert f["flux_tensor"].compression is None

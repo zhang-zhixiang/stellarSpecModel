@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bz2
+import io
 import os
 import re
 from pathlib import Path
@@ -222,12 +223,13 @@ class BOSZ2017Source:
         filters: Mapping[str, tuple[float, float]] | None = None,
     ) -> Iterator[tuple[dict[str, float], np.ndarray, np.ndarray]]:
         try:
-            with bz2.open(raw_path, "rt", encoding="ascii", errors="replace") as fh:
-                data = np.loadtxt(fh, dtype=np.float64)
+            with bz2.open(raw_path, "rb") as fh:
+                raw_bytes = fh.read()
+            data = np.loadtxt(io.BytesIO(raw_bytes), usecols=(0, 1), dtype=np.float64)
         except Exception as exc:  # noqa: BLE001
             raise ParseError(f"Failed to parse BOSZ 2017 spectrum {raw_path}: {exc}") from exc
 
-        if data.ndim != 2 or data.shape[1] < 2:
+        if data.ndim != 2 or data.shape[1] != 2:
             raise ParseError(f"Unexpected BOSZ 2017 column count in {raw_path}")
 
         wave = data[:, 0]

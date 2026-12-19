@@ -11,7 +11,13 @@ import signal
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+    as_completed,
+    wait,
+)
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
@@ -863,7 +869,86 @@ def export_aria2(
 
 
 # ---------------------------------------------------------------------------
-# Single-threaded, memory-safe HDF5 v2 assembly
+# Multiprocessing worker helpers for build_grid() (must be top-level for spawn)
+# ---------------------------------------------------------------------------
+_BUILD_WORKER_STATE: dict[str, Any] = {}
+
+
+def _canonicalize_params(p: Mapping[str, float]) -> dict[str, float]:
+    """Map 'mh' -> 'feh' so SpecModel.get_flux(teff=..., logg=..., feh=...) works seamlessly."""
+    return {("feh" if k == "mh" else k): float(v) for k, v in p.items()}
+
+
+def _init_build_worker(
+    source_name: str,
+    saved_family: str | None,
+    shared_wave: np.ndarray | None,
+    target_wave: np.ndarray,
+    wave_spec: WaveSpec | None,
+    norm_wr: tuple[float, float] | None,
+    active_raw_filters: Mapping[str, tuple[float, float]],
+    explicit_canon_filters: Mapping[str, tuple[float, float]] | None,
+    zero_policy: str,
+    dtype: str,
+) -> None:
+    """Initialize per-worker state once per process (avoids re-pickling waves per file)."""
+    src = get_source(source_name)
+    if source_name == "allende2018" and saved_family:
+        from .sources.allende2018 import Allende2018Source
+        src = Allende2018Source(grid_family=saved_family)
+    _BUILD_WORKER_STATE.clear()
+    _BUILD_WORKER_STATE.update(
+        src=src,
+        shared_wave=shared_wave,
+        target_wave=target_wave,
+        wave_spec=wave_spec,
+        norm_wr=norm_wr,
+        active_raw_filters=active_raw_filters,
+        explicit_canon_filters=explicit_canon_filters,
+        zero_policy=zero_policy,
+        dtype=dtype,
+    )
+
+
+def _run_build_worker(
+    payload: tuple[TaskItem, str],
+) -> list[tuple[dict[str, float], np.ndarray]]:
+    """Decompress, parse, crop/resample and log-transform one raw file in a worker process."""
+    item, raw_path_str = payload
+    st = _BUILD_WORKER_STATE
+    src = st["src"]
+    shared_wave = st["shared_wave"]
+    target_wave = st["target_wave"]
+    wave_spec = st["wave_spec"]
+    norm_wr = st["norm_wr"]
+    active_raw_filters = st["active_raw_filters"]
+    explicit_canon_filters = st["explicit_canon_filters"]
+    zero_policy = st["zero_policy"]
+    dtype = st["dtype"]
+
+    out: list[tuple[dict[str, float], np.ndarray]] = []
+    for spec_params, wave, flux in src.iter_spectra(
+        Path(raw_path_str), item, shared_wave, filters=active_raw_filters
+    ):
+        cparams = _canonicalize_params(spec_params)
+        if explicit_canon_filters is not None and not params_match(cparams, explicit_canon_filters):
+            continue
+        if norm_wr is not None:
+            if wave_spec is not None and wave_spec.kind != "native":
+                wave_use, flux_use = bracket_wave(wave, flux, norm_wr)
+            else:
+                m = (wave >= norm_wr[0]) & (wave <= norm_wr[1])
+                wave_use, flux_use = wave[m], flux[m]
+        else:
+            wave_use, flux_use = wave, flux
+        resampled = resample_spectrum(wave_use, flux_use, target_wave)
+        log_flux = _to_log10_flux(resampled, zero_policy=zero_policy, dtype=dtype)
+        out.append((cparams, log_flux))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Single-writer, memory-safe HDF5 v2 assembly (with parallel raw decoding)
 # ---------------------------------------------------------------------------
 def build_grid(
     save_dir: str | Path,
@@ -877,16 +962,34 @@ def build_grid(
     resample: Mapping[str, Any] | WaveSpec | None = None,
     zero_policy: Literal["floor", "nan"] = "floor",
     dtype: str = "float32",
+    workers: int | None = None,
+    compression: Literal["gzip", "lzf", "none"] | None = "gzip",
+    compression_level: int = 4,
     progress: bool = True,
 ) -> Path:
     """Safely merge completed spectra in ``save_dir`` into a SpecGrid HDF5 v2 file.
 
-    Runs strictly single-threaded and streams each spectrum directly into the
-    chunked compressed HDF5 dataset (O(1) RAM per spectrum), writing explicit
-    flux units, wavelength units, and vacuum/air wavelength frame metadata.
+    Raw-file decompression/parsing/resampling can run in parallel across worker
+    processes (``workers`` defaults to ``min(8, cpu_count)`` for larger
+    single-spectrum grids), while all HDF5 writes occur strictly in the main
+    process with bounded in-flight memory.
     When ``output_h5`` is omitted, writes to ``<config.grid_PATH>/<model_id>.h5``.
     """
     t0 = time.monotonic()
+
+    norm_comp = None if compression is None else str(compression).strip().lower()
+    if norm_comp in ("none", ""):
+        norm_comp = None
+    elif norm_comp not in ("gzip", "lzf"):
+        raise ValueError(
+            f"Unsupported HDF5 compression {compression!r}; expected 'gzip', 'lzf', or 'none'."
+        )
+    if norm_comp == "gzip" and not (0 <= int(compression_level) <= 9):
+        raise ValueError(
+            f"compression_level must be between 0 and 9 for gzip, got {compression_level}."
+        )
+    if workers is not None and int(workers) < 1:
+        raise ValueError(f"workers must be >= 1, got {workers}.")
     save_path = Path(save_dir).expanduser().resolve()
     db_path = save_path / _DB_FILENAME
     if not db_path.is_file():
@@ -939,15 +1042,6 @@ def build_grid(
     # Gather spectrum references: either lightweight processed .npy files or raw files
     tw_file = save_path / "processed" / "target_wave.npy"
     use_processed = any(bool(r.processed_entries) for r in done_records) and tw_file.is_file()
-
-    # Build a list of (canonical_params_dict, loader_spec)
-    # Canonical naming: map 'mh' -> 'feh' so SpecModel.get_flux(teff=..., logg=..., feh=...) works seamlessly
-    def _canonicalize_params(p: Mapping[str, float]) -> dict[str, float]:
-        out = {}
-        for k, v in p.items():
-            key = "feh" if k == "mh" else k
-            out[key] = float(v)
-        return out
 
     entries: list[tuple[dict[str, float], Path | None, tuple[TaskRecord, Path] | None]] = []
     target_wave: np.ndarray | None = None
@@ -1105,10 +1199,33 @@ def build_grid(
     valid_mask = np.zeros(grid_shape, dtype=bool)
     grid_parameters = {k: np.full(grid_shape, np.nan, dtype=np.float64) for k in axis_names}
 
+    # Deduplicate raw file tasks up front and choose worker count
+    raw_tasks: list[tuple[TaskRecord, Path]] = []
+    if not use_processed:
+        seen_raw_paths: set[Path] = set()
+        for _params, _npy, raw_info in entries:
+            assert raw_info is not None
+            rec, raw_path = raw_info
+            if raw_path not in seen_raw_paths:
+                seen_raw_paths.add(raw_path)
+                raw_tasks.append((rec, raw_path))
+
+    has_multi_spectrum = any(
+        rec.extra.get("multi_spectrum") == "true" for rec, _ in raw_tasks
+    )
+    if use_processed or has_multi_spectrum or len(raw_tasks) < 2:
+        eff_workers = 1
+    elif workers is None:
+        eff_workers = min(8, os.cpu_count() or 1) if len(raw_tasks) >= 16 else 1
+    else:
+        eff_workers = max(1, min(int(workers), len(raw_tasks)))
+
+    comp_label = f"gzip:{int(compression_level)}" if norm_comp == "gzip" else (norm_comp or "none")
     if progress:
         _emit_status(
             f"[build] Assembling {grid_id} -> {out_path} "
-            f"(axes={axis_names}, shape={grid_shape}, n_wave={n_wave}, spectra={len(entries)})"
+            f"(axes={axis_names}, shape={grid_shape}, n_wave={n_wave}, "
+            f"spectra={len(entries)}, workers={eff_workers}, compression={comp_label})"
         )
 
     write_bar = None
@@ -1125,19 +1242,25 @@ def build_grid(
         except ImportError:
             write_bar = None
 
+    flux_dset_kwargs: dict[str, Any] = {
+        "shape": grid_shape + (n_wave,),
+        "dtype": out_dtype,
+        "fillvalue": np.nan,
+        "chunks": chunks,
+    }
+    if norm_comp == "gzip":
+        flux_dset_kwargs.update(
+            compression="gzip",
+            compression_opts=int(compression_level),
+            shuffle=True,
+        )
+    elif norm_comp == "lzf":
+        flux_dset_kwargs.update(compression="lzf", shuffle=True)
+
     try:
         with h5py.File(tmp_h5, "w") as h5:
             h5.create_dataset("wave", data=target_wave)
-            flux_dset = h5.create_dataset(
-                "flux_tensor",
-                shape=grid_shape + (n_wave,),
-                dtype=out_dtype,
-                fillvalue=np.nan,
-                chunks=chunks,
-                compression="gzip",
-                compression_opts=4,
-                shuffle=True,
-            )
+            flux_dset = h5.create_dataset("flux_tensor", **flux_dset_kwargs)
 
             seen_params: dict[tuple[int, ...], dict[str, float]] = {}
 
@@ -1156,6 +1279,19 @@ def build_grid(
                     return False
                 seen_params[idx] = params_map
                 return True
+
+            def _write_spectrum(cparams: dict[str, float], log_flux: np.ndarray) -> None:
+                idx = tuple(index_maps[k][_canonical_axis_key(cparams[k])] for k in axis_names)
+                if not _record_index(idx, cparams):
+                    if write_bar is not None:
+                        write_bar.update(1)
+                    return
+                flux_dset[idx] = log_flux
+                valid_mask[idx] = bool(np.all(np.isfinite(log_flux)))
+                for k in axis_names:
+                    grid_parameters[k][idx] = cparams[k]
+                if write_bar is not None:
+                    write_bar.update(1)
 
             if use_processed:
                 assert stored_wave is not None
@@ -1192,26 +1328,58 @@ def build_grid(
                         grid_parameters[k][idx] = params[k]
                     if write_bar is not None:
                         write_bar.update(1)
+            elif eff_workers > 1:
+                # Parallel raw decompression/parsing/resampling; single main-process HDF5 writer
+                # with bounded in-flight tasks to keep RAM O(workers * n_wave).
+                max_in_flight = eff_workers * 2
+                task_iter = iter(raw_tasks)
+                with ProcessPoolExecutor(
+                    max_workers=eff_workers,
+                    initializer=_init_build_worker,
+                    initargs=(
+                        source_name,
+                        saved_family,
+                        shared_wave,
+                        target_wave,
+                        wave_spec,
+                        norm_wr,
+                        active_raw_filters,
+                        explicit_canon_filters,
+                        zero_policy,
+                        dtype,
+                    ),
+                ) as pool:
+                    pending = set()
+
+                    def _submit_next() -> bool:
+                        try:
+                            rec, raw_path = next(task_iter)
+                        except StopIteration:
+                            return False
+                        pending.add(
+                            pool.submit(_run_build_worker, (_record_to_item(rec), str(raw_path)))
+                        )
+                        return True
+
+                    for _ in range(max_in_flight):
+                        if not _submit_next():
+                            break
+
+                    while pending:
+                        done_futs, pending = wait(pending, return_when=FIRST_COMPLETED)
+                        for fut in done_futs:
+                            for cparams, log_flux in fut.result():
+                                _write_spectrum(cparams, log_flux)
+                            _submit_next()
             else:
-                # Stream raw files once per file (handles multi-spectrum files efficiently)
-                seen_files: set[Path] = set()
-                for _params, _npy, raw_info in entries:
-                    assert raw_info is not None
-                    rec, raw_path = raw_info
-                    if raw_path in seen_files:
-                        continue
-                    seen_files.add(raw_path)
+                # Stream raw files once per file (handles multi-spectrum archives in O(1) RAM)
+                for rec, raw_path in raw_tasks:
                     item = _record_to_item(rec)
                     for spec_params, wave, flux in src.iter_spectra(
                         raw_path, item, shared_wave, filters=active_raw_filters
                     ):
                         cparams = _canonicalize_params(spec_params)
                         if explicit_canon_filters is not None and not params_match(cparams, explicit_canon_filters):
-                            continue
-                        idx = tuple(index_maps[k][_canonical_axis_key(cparams[k])] for k in axis_names)
-                        if not _record_index(idx, cparams):
-                            if write_bar is not None:
-                                write_bar.update(1)
                             continue
                         if norm_wr is not None:
                             if wave_spec is not None and wave_spec.kind != "native":
@@ -1225,12 +1393,7 @@ def build_grid(
                         log_flux = _to_log10_flux(
                             resampled, zero_policy=zero_policy, dtype=dtype
                         )
-                        flux_dset[idx] = log_flux
-                        valid_mask[idx] = bool(np.all(np.isfinite(log_flux)))
-                        for k in axis_names:
-                            grid_parameters[k][idx] = cparams[k]
-                        if write_bar is not None:
-                            write_bar.update(1)
+                        _write_spectrum(cparams, log_flux)
 
             h5.create_dataset("valid_mask", data=valid_mask)
             for k in axis_names:

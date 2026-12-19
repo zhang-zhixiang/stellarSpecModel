@@ -94,6 +94,8 @@ ssm build <save_dir|source> [OPTIONS]
 - `--model-id ID`：自定义网格 ID（默认 `<source>_<resolution>`）；
 - `--wave-range MIN:MAX`、`--resample SPEC`：构建时裁剪/重采样（对原始文件和已预处理 `.npy` 均生效）；
 - `--dtype TYPE`：`flux_tensor` 存储精度（如 `float32`、`float64`、`float16`，默认 `float32`）；
+- `--workers N`：原始文件多进程并行解压/解析进程数（默认大网格自动取 `min(8, CPU 核数)`，主进程单写盘）；
+- `--compression {gzip,lzf,none}`、`--compression-level 0-9`：HDF5 压缩算法与 `gzip` 压缩级别（默认 `gzip` 级别 4；追求极致构建速度可设 `--compression-level 1` 或 `--compression lzf`）；
 - `--register`：构建完成后自动注册到 `ModelRegistry`；
 - `--overwrite`：覆盖已有输出文件。
 
@@ -102,6 +104,10 @@ ssm build <save_dir|source> [OPTIONS]
 ```bash
 # 默认输出到 ~/.stellarSpecModel/grid_data/phoenix_R10000.h5 并自动注册
 ssm build phoenix -R R10000 --register
+
+# 多进程加速构建大规模 BOSZ 2017 目录（可选更快的压缩档位）
+ssm build bosz2017 --workers 8 --compression-level 1 --register --overwrite
+ssm build bosz2017 --workers 8 --compression lzf --register --overwrite
 
 # 自定义裁剪波段、重采样和输出路径
 ssm build phoenix -R R10000 -o ./phoenix_opt.h5 \

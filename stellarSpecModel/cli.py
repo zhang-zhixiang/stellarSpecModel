@@ -292,6 +292,9 @@ def cmd_build(args) -> int:
         wave_range=args.wave_range,
         resample=args.resample,
         dtype=args.dtype,
+        workers=args.workers,
+        compression=args.compression,
+        compression_level=args.compression_level,
         progress=not args.json,
     )
     if args.json:
@@ -786,6 +789,26 @@ def build_parser() -> argparse.ArgumentParser:
         type=_dtype,
         default="float32",
         help="storage dtype for flux_tensor (e.g. float32, float64; default: float32)",
+    )
+    p.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="worker processes for raw file decoding (default: auto up to 8 for >=16 files)",
+    )
+    p.add_argument(
+        "--compression",
+        choices=("gzip", "lzf", "none"),
+        default="gzip",
+        help="HDF5 flux_tensor compression algorithm (default: gzip)",
+    )
+    p.add_argument(
+        "--compression-level",
+        type=int,
+        default=4,
+        choices=range(0, 10),
+        metavar="0-9",
+        help="gzip compression level 0-9 (default: 4, ignored for lzf/none)",
     )
     p.add_argument("--model-id", default=None)
     p.add_argument("--register", action="store_true")
