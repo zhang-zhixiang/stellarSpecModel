@@ -321,16 +321,29 @@ class TaskQueue:
             ).fetchall()
         return [self._row_to_record(r) for r in rows]
 
-    def summary(self) -> dict[str, int]:
+    def summary(self, *, task_ids: Sequence[str] | None = None) -> dict[str, int]:
         counts = {"total": 0, "done": 0, "pending": 0, "downloading": 0, "failed": 0}
+        if task_ids is None:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT status, COUNT(*) AS cnt FROM tasks GROUP BY status"
+                ).fetchall()
+            for row in rows:
+                status = row["status"]
+                cnt = int(row["cnt"])
+                counts["total"] += cnt
+                if status in counts:
+                    counts[status] = cnt
+            return counts
+
+        id_set = set(task_ids)
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT status, COUNT(*) AS cnt FROM tasks GROUP BY status"
-            ).fetchall()
+            rows = self._conn.execute("SELECT task_id, status FROM tasks").fetchall()
         for row in rows:
+            if row["task_id"] not in id_set:
+                continue
             status = row["status"]
-            cnt = int(row["cnt"])
-            counts["total"] += cnt
+            counts["total"] += 1
             if status in counts:
-                counts[status] = cnt
+                counts[status] += 1
         return counts

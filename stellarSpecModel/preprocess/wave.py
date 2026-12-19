@@ -77,6 +77,30 @@ def crop_wave(wave: np.ndarray, bounds: tuple[float, float] | None) -> np.ndarra
     return wave[mask]
 
 
+def bracket_wave(
+    wave: np.ndarray,
+    flux: np.ndarray,
+    bounds: tuple[float, float],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Slice ``(wave, flux)`` to ``bounds`` plus 1 bracketing source pixel on each side.
+
+    Used before flux-conserving resampling so the outermost bins of a target
+    grid spanning ``bounds`` retain full bin-edge coverage when the input
+    spectrum extends beyond ``bounds``.
+    """
+    wave = np.asarray(wave, dtype=np.float64)
+    flux = np.asarray(flux, dtype=np.float64)
+    low, high = float(bounds[0]), float(bounds[1])
+    if wave.size == 0 or wave[-1] < low or wave[0] > high:
+        raise SelectionError(
+            f"wavelength range [{low}, {high}] does not overlap the spectrum "
+            f"[{float(wave[0]):g}, {float(wave[-1]):g}]"
+        )
+    lo_idx = max(0, int(np.searchsorted(wave, low, side="right")) - 2)
+    hi_idx = min(wave.size - 1, int(np.searchsorted(wave, high, side="left")) + 1)
+    return wave[lo_idx : hi_idx + 1], flux[lo_idx : hi_idx + 1]
+
+
 def wave_spec_from_user(spec: Mapping | WaveSpec | None) -> WaveSpec | None:
     """Normalise the public ``resample=`` argument."""
     if spec is None or isinstance(spec, WaveSpec):

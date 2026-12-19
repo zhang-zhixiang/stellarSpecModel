@@ -59,3 +59,22 @@ def test_task_queue_thread_safety(tmp_path):
 
         assert q.summary()["done"] == 40
         assert q.get_unfinished() == []
+
+
+def test_summary_scoped_to_task_ids(tmp_path):
+    db = tmp_path / "scoped.sqlite3"
+    items = [
+        TaskItem(task_id=f"t{i}", url=f"https://example.org/{i}", filename=f"{i}.fits", params={}, resolution="r50000")
+        for i in range(5)
+    ]
+    with TaskQueue(db) as q:
+        q.upsert_tasks(items, "bosz2024")
+        q.mark_done("t0", raw_path="raw/0.fits")
+        q.mark_failed("t1", "timeout")
+        q.mark_done("t2", raw_path="raw/2.fits")
+
+        global_counts = q.summary()
+        assert global_counts == {"total": 5, "done": 2, "pending": 2, "downloading": 0, "failed": 1}
+
+        subset_counts = q.summary(task_ids=["t2", "t3", "t4"])
+        assert subset_counts == {"total": 3, "done": 1, "pending": 2, "downloading": 0, "failed": 0}

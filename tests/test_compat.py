@@ -71,3 +71,11 @@ def test_legacy_fetch_grid_local_only(isolated_paths):
     grid_file.parent.mkdir(parents=True, exist_ok=True)
     grid_file.write_bytes(b"placeholder")
     assert config.fetch_grid("MARCS") == str(grid_file)
+
+
+def test_tlusty_wd_imports_without_spectool(monkeypatch):
+    import importlib
+    monkeypatch.setitem(sys.modules, "spectool", None)
+    monkeypatch.delitem(sys.modules, "stellarSpecModel.tlustyWD", raising=False)
+    mod = importlib.import_module("stellarSpecModel.tlustyWD")
+    assert hasattr(mod, "TlustyWDModel")

@@ -23,7 +23,7 @@ from .. import config
 from ..excepts import GridBuildError, SelectionError
 from ..grid import _encode_attr
 from ..preprocess.resample import resample_spectrum
-from ..preprocess.wave import WaveSpec, crop_wave, wave_spec_from_user
+from ..preprocess.wave import WaveSpec, bracket_wave, crop_wave, wave_spec_from_user
 from .fetcher import (
     DownloadInterrupted,
     HttpFetcher,
@@ -122,6 +122,12 @@ def _detect_sampling(wave: np.ndarray) -> str:
     return "custom"
 
 
+def _canonical_axis_key(v: float) -> float:
+    """Scale-invariant key (7 sig figs) merging float32/float64 noise without colliding small scales."""
+    val = float(f"{float(v):.7g}")
+    return 0.0 if val == 0.0 else val
+
+
 def _to_log10_flux(
     flux: np.ndarray,
     *,
@@ -131,10 +137,12 @@ def _to_log10_flux(
     flux = np.asarray(flux, dtype=np.float64)
     with np.errstate(divide="ignore", invalid="ignore"):
         if zero_policy == "floor":
-            positive = flux[np.isfinite(flux) & (flux > 0)]
+            finite = np.isfinite(flux)
+            positive = flux[finite & (flux > 0)]
             floor = float(np.median(positive)) * 1e-30 if positive.size else _LOG_EPS
-            bad = ~np.isfinite(flux) | (flux <= 0)
-            safe = np.where(bad, floor, flux)
+            # Floor ONLY finite non-positive pixels (e.g. F == 0 in deep UV);
+            # preserve NaN/non-finite pixels (out-of-coverage bins) so valid_mask stays truthful.
+            safe = np.where(finite & (flux <= 0), floor, np.where(finite, flux, np.nan))
             log_flux = np.log10(safe)
         elif zero_policy == "nan":
             safe = np.where(np.isfinite(flux) & (flux > 0), flux, np.nan)
@@ -246,13 +254,16 @@ def _apply_single_postprocess(
     assert pp_config is not None
     wave_spec = wave_spec_from_user(pp_config.resample)
     if pp_config.wave_range is not None:
-        wlo, whi = pp_config.wave_range
-        mask = (wave >= wlo) & (wave <= whi)
-        if not np.any(mask):
-            raise SelectionError(
-                f"Spectrum {params} has no overlap with wave_range={pp_config.wave_range}"
-            )
-        wave, flux = wave[mask], flux[mask]
+        if wave_spec is not None and wave_spec.kind != "native":
+            wave, flux = bracket_wave(wave, flux, pp_config.wave_range)
+        else:
+            wlo, whi = pp_config.wave_range
+            mask = (wave >= wlo) & (wave <= whi)
+            if not np.any(mask):
+                raise SelectionError(
+                    f"Spectrum {params} has no overlap with wave_range={pp_config.wave_range}"
+                )
+            wave, flux = wave[mask], flux[mask]
 
     with target_wave_lock:
         if target_wave_box["wave"] is None:
@@ -548,12 +559,12 @@ def download_grid(
                 )
 
             if dry_run:
-                counts = queue.summary()
+                counts = queue.summary(task_ids=item_ids)
                 return DownloadSummary(
                     source=meta.name,
                     resolution=res_tag,
                     save_dir=save_path,
-                    total=len(item_ids),
+                    total=counts["total"],
                     done=counts["done"],
                     failed=counts["failed"],
                     pending=counts["pending"],
@@ -722,7 +733,7 @@ def download_grid(
                     f"avg {format_rate(tracker.avg_rate())})"
                 )
 
-            counts = queue.summary()
+            counts = queue.summary(task_ids=item_ids)
 
         hdf5_out: Path | None = None
         if build_hdf5 and not interrupted and counts["done"] > 0:
@@ -1020,11 +1031,11 @@ def build_grid(
     fixed_params: dict[str, float] = {}
 
     for key in all_keys:
-        vals = np.unique(np.round([e[0][key] for e in entries], 6))
+        vals = np.unique([_canonical_axis_key(e[0][key]) for e in entries])
         if vals.size >= 2:
             axis_names.append(key)
             axes[key] = vals.astype(np.float64)
-            index_maps[key] = {round(float(v), 6): i for i, v in enumerate(vals)}
+            index_maps[key] = {_canonical_axis_key(v): i for i, v in enumerate(vals)}
         elif vals.size == 1:
             fixed_params[key] = float(vals[0])
 
@@ -1080,23 +1091,47 @@ def build_grid(
                 shuffle=True,
             )
 
+            seen_params: dict[tuple[int, ...], dict[str, float]] = {}
+
+            def _record_index(idx: tuple[int, ...], params_map: dict[str, float]) -> bool:
+                """Return False if an identical duplicate node was already written; raise on collision."""
+                if idx in seen_params:
+                    prev = seen_params[idx]
+                    if any(
+                        not np.isclose(prev[k], params_map[k], rtol=1e-6, atol=1e-9)
+                        for k in axis_names
+                    ):
+                        raise GridBuildError(
+                            f"Parameter rounding collision at grid index {idx}: "
+                            f"{prev} vs {params_map}"
+                        )
+                    return False
+                seen_params[idx] = params_map
+                return True
+
             if use_processed:
                 assert stored_wave is not None
                 for params, npy_path, _ in entries:
-                    idx = tuple(index_maps[k][round(params[k], 6)] for k in axis_names)
+                    idx = tuple(index_maps[k][_canonical_axis_key(params[k])] for k in axis_names)
+                    if not _record_index(idx, params):
+                        if write_bar is not None:
+                            write_bar.update(1)
+                        continue
                     arr = np.asarray(np.load(npy_path), dtype=np.float64)
                     if arr.size != stored_wave.size:
                         raise GridBuildError(
                             f"{npy_path}: spectrum length {arr.size} != stored wave {stored_wave.size}"
                         )
                     if processed_regrid:
+                        lin_all = np.power(10.0, arr)
                         if norm_wr is not None:
-                            m = (stored_wave >= norm_wr[0]) & (stored_wave <= norm_wr[1])
-                            w_use = stored_wave[m]
-                            lin_flux = np.power(10.0, arr[m])
+                            if wave_spec is not None and wave_spec.kind != "native":
+                                w_use, lin_flux = bracket_wave(stored_wave, lin_all, norm_wr)
+                            else:
+                                m = (stored_wave >= norm_wr[0]) & (stored_wave <= norm_wr[1])
+                                w_use, lin_flux = stored_wave[m], lin_all[m]
                         else:
-                            w_use = stored_wave
-                            lin_flux = np.power(10.0, arr)
+                            w_use, lin_flux = stored_wave, lin_all
                         resampled = resample_spectrum(w_use, lin_flux, target_wave)
                         arr_out = _to_log10_flux(
                             resampled, zero_policy=zero_policy, dtype=dtype
@@ -1123,10 +1158,17 @@ def build_grid(
                         raw_path, item, shared_wave, filters=saved_filters
                     ):
                         cparams = _canonicalize_params(spec_params)
-                        idx = tuple(index_maps[k][round(cparams[k], 6)] for k in axis_names)
+                        idx = tuple(index_maps[k][_canonical_axis_key(cparams[k])] for k in axis_names)
+                        if not _record_index(idx, cparams):
+                            if write_bar is not None:
+                                write_bar.update(1)
+                            continue
                         if norm_wr is not None:
-                            m = (wave >= norm_wr[0]) & (wave <= norm_wr[1])
-                            wave_use, flux_use = wave[m], flux[m]
+                            if wave_spec is not None and wave_spec.kind != "native":
+                                wave_use, flux_use = bracket_wave(wave, flux, norm_wr)
+                            else:
+                                m = (wave >= norm_wr[0]) & (wave <= norm_wr[1])
+                                wave_use, flux_use = wave[m], flux[m]
                         else:
                             wave_use, flux_use = wave, flux
                         resampled = resample_spectrum(wave_use, flux_use, target_wave)

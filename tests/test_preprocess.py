@@ -164,6 +164,47 @@ def test_zero_policy_floor_keeps_finite_values():
     assert grid.valid_mask.all()
 
 
+def test_zero_policy_floor_preserves_out_of_coverage_nan_in_builder_and_pipeline():
+    """Out-of-coverage NaN must stay NaN (valid_mask=False), never be floored to 1e-30."""
+    from stellarSpecModel.download.pipeline import _to_log10_flux
+
+    # 1. pipeline._to_log10_flux: finite 0.0 floored, NaN preserved
+    arr = np.array([100.0, 0.0, -1.0, np.nan])
+    logged = _to_log10_flux(arr, zero_policy="floor", dtype="float32")
+    assert np.all(np.isfinite(logged[:3]))
+    assert np.isnan(logged[3])
+
+    # 2. GridBuilder: spectrum shorter than target_wave gets NaN outside coverage -> valid_mask=False
+    full_wave = np.linspace(4000.0, 5000.0, 21)
+    short_wave = np.linspace(4200.0, 4800.0, 13)
+    builder = GridBuilder(zero_policy="floor")
+    builder.add(_raw(full_wave, 3000.0, 2.0, 0.0))
+    builder.add(_raw(full_wave, 3000.0, 4.0, 0.0))
+    builder.add(_raw(full_wave, 4000.0, 2.0, 0.0))
+    builder.add(_raw(short_wave, 4000.0, 4.0, 0.0))  # missing 4000-4200 & 4800-5000!
+    grid = builder.build()
+    assert grid.valid_mask[0, 0] and grid.valid_mask[0, 1] and grid.valid_mask[1, 0]
+    assert not grid.valid_mask[1, 1]
+    assert np.any(np.isnan(grid.flux_tensor[1, 1]))
+
+
+def test_builder_small_scale_axis_no_rounding_collision():
+    """Axis values like 1e-6 vs 1.2e-6 must not collide under 6-decimal rounding."""
+    wave = np.linspace(4000.0, 5000.0, 10)
+    builder = GridBuilder()
+    for teff in (4000.0, 5000.0):
+        for z_mass in (1.0e-6, 1.2e-6):
+            spec = RawSpectrum(
+                wave=wave,
+                flux=np.full_like(wave, 1e5),
+                params={"teff": teff, "z_mass": z_mass},
+            )
+            builder.add(spec)
+    grid = builder.build()
+    assert grid.shape == (2, 2)
+    np.testing.assert_allclose(grid.axes["z_mass"], [1.0e-6, 1.2e-6])
+
+
 def test_vacuum_air_conversion_and_mixed_threshold(tiny_grid):
     from stellarSpecModel.specmodel import SpecModel
 

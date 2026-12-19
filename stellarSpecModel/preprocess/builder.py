@@ -11,11 +11,17 @@ from .. import config
 from ..excepts import GridBuildError, SelectionError
 from ..grid import SpecGrid
 from .resample import resample_spectrum
-from .wave import WaveSpec, crop_wave
+from .wave import WaveSpec, bracket_wave, crop_wave
 
 PREPROCESS_VERSION = "2"
 CANONICAL_AXES = ("teff", "logg", "feh")
 _LOG_EPS = np.finfo(np.float64).tiny
+
+
+def _canonical_axis_key(v: float) -> float:
+    """Scale-invariant 7-sig-fig key merging float32/float64 noise without colliding small scales."""
+    val = float(f"{float(v):.7g}")
+    return 0.0 if val == 0.0 else val
 
 
 @dataclass
@@ -93,13 +99,16 @@ class GridBuilder:
             self._wave_frame = spectrum.wave_frame
 
         if self.wave_range is not None:
-            mask = (wave >= self.wave_range[0]) & (wave <= self.wave_range[1])
-            if not np.any(mask):
-                raise SelectionError(
-                    f"spectrum for {dict(spectrum.params)} has no overlap with "
-                    f"wave_range={self.wave_range}"
-                )
-            wave, flux = wave[mask], flux[mask]
+            if self.wave_spec is not None and self.wave_spec.kind != "native":
+                wave, flux = bracket_wave(wave, flux, self.wave_range)
+            else:
+                mask = (wave >= self.wave_range[0]) & (wave <= self.wave_range[1])
+                if not np.any(mask):
+                    raise SelectionError(
+                        f"spectrum for {dict(spectrum.params)} has no overlap with "
+                        f"wave_range={self.wave_range}"
+                    )
+                wave, flux = wave[mask], flux[mask]
 
         if self._target_wave is None:
             self._target_wave = self._initialise_target(wave)
@@ -108,11 +117,13 @@ class GridBuilder:
 
         with np.errstate(divide="ignore", invalid="ignore"):
             if self.zero_policy == "floor":
-                positive = flux[np.isfinite(flux) & (flux > 0)]
+                finite = np.isfinite(flux)
+                positive = flux[finite & (flux > 0)]
                 floor = float(np.median(positive)) * 1e-30 if positive.size else _LOG_EPS
-                bad = ~np.isfinite(flux) | (flux <= 0)
-                self._n_zero += int(np.count_nonzero(bad))
-                flux = np.where(bad, floor, flux)
+                bad_zero = finite & (flux <= 0)
+                self._n_zero += int(np.count_nonzero(bad_zero))
+                # Floor ONLY finite non-positive pixels; preserve NaN (out-of-coverage bins) as NaN.
+                flux = np.where(bad_zero, floor, np.where(finite, flux, np.nan))
                 log_flux = np.log10(flux)
             else:
                 flux = np.where(np.isfinite(flux) & (flux > 0), flux, np.nan)
@@ -164,10 +175,9 @@ class GridBuilder:
         axes = {}
         index_maps = {}
         for name in axis_names:
-            values = np.array([row[0][name] for row in self._rows], dtype=np.float64)
-            unique = np.unique(np.round(values, 6))
-            axes[name] = unique
-            index_maps[name] = {round(float(v), 6): i for i, v in enumerate(unique)}
+            unique = np.unique([_canonical_axis_key(row[0][name]) for row in self._rows])
+            axes[name] = unique.astype(np.float64)
+            index_maps[name] = {_canonical_axis_key(v): i for i, v in enumerate(unique)}
 
         shape = tuple(axes[name].size for name in axis_names)
         n_wave = self._target_wave.size
@@ -178,7 +188,7 @@ class GridBuilder:
 
         seen = set()
         for params, log_flux in self._rows:
-            index = tuple(index_maps[name][round(params[name], 6)] for name in axis_names)
+            index = tuple(index_maps[name][_canonical_axis_key(params[name])] for name in axis_names)
             if index in seen:
                 raise GridBuildError(
                     "duplicate parameter combination after rounding: "
@@ -232,9 +242,7 @@ class GridBuilder:
         names = []
         singleton: dict[str, float] = {}
         for name in ordered:
-            values = np.unique(
-                np.round(np.array([row[0][name] for row in self._rows], dtype=np.float64), 6)
-            )
+            values = np.unique([_canonical_axis_key(row[0][name]) for row in self._rows])
             if values.size >= 2:
                 names.append(name)
             elif values.size == 1:
