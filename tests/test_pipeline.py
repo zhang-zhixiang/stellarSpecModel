@@ -481,6 +481,33 @@ def test_export_aria2_validates_save_dir_and_includes_shared_wave(tmp_path):
     assert "r10000/m+0.00/other.txt.gz" not in text3
 
 
+def test_cli_build_dtype_option_preserves_float64(mock_server, tmp_path):
+    from stellarSpecModel.cli import main
+
+    base_url, _ = mock_server
+    save_dir = tmp_path / "dtype_run"
+    src = _FakeSource(base_url)
+
+    summary = download_grid(
+        src,
+        save_dir,
+        teff=(5000, 6000),
+        logg=(4.0, 4.5),
+        mh=(-1.0, 0.0),
+        keep_raw=False,
+        workers=2,
+        progress=False,
+    )
+    assert summary.done == 8
+
+    out_h5 = tmp_path / "built_float64.h5"
+    assert main([
+        "build", str(save_dir), "-o", str(out_h5), "--dtype", "float64", "--json",
+    ]) == 0
+    grid = SpecGrid.from_hdf5(out_h5, lazy=False)
+    assert grid.flux_tensor.dtype == np.float64
+
+
 def test_incremental_download_merges_filters_forwards_dtype_and_guards_legacy_post_process(
     mock_server, tmp_path
 ):

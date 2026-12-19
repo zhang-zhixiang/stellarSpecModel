@@ -55,6 +55,20 @@ def _resolution(text: str | None) -> int | str | None:
     return s
 
 
+def _dtype(text: str) -> str:
+    import numpy as np
+
+    try:
+        dt = np.dtype(text)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(f"invalid dtype {text!r}: {exc}") from exc
+    if dt.kind != "f":
+        raise argparse.ArgumentTypeError(
+            f"dtype must be a floating-point type (e.g. float32, float64), got {text!r}"
+        )
+    return dt.name
+
+
 def _meta_dict(meta) -> dict:
     return {
         "name": meta.name,
@@ -277,6 +291,7 @@ def cmd_build(args) -> int:
         overwrite=args.overwrite,
         wave_range=args.wave_range,
         resample=args.resample,
+        dtype=args.dtype,
         progress=not args.json,
     )
     if args.json:
@@ -356,6 +371,48 @@ def _format_axis_values(vals, *, full: bool = False, max_items: int = 16) -> str
     head = ", ".join(fmt(x) for x in arr[:4])
     tail = ", ".join(fmt(x) for x in arr[-3:])
     return f"[{head}, ..., {tail}]"
+
+
+def cmd_remove(args) -> int:
+    from . import registry
+
+    reg = registry.get_registry()
+    if not reg.exists(args.model_id):
+        raise SelectionError(f"Model '{args.model_id}' not found in registry.")
+
+    record = reg.get(args.model_id)
+    file_path = reg.get_absolute_path(args.model_id)
+    is_alias = record.get("kind") == "alias"
+    file_existed = bool(
+        args.delete_file
+        and not is_alias
+        and file_path is not None
+        and file_path.is_file()
+    )
+
+    reg.remove(args.model_id, delete_file=args.delete_file)
+    file_deleted = bool(
+        file_existed and file_path is not None and not file_path.exists()
+    )
+    removed_file = str(file_path) if file_deleted else None
+    payload = {
+        "id": args.model_id,
+        "kind": record.get("kind"),
+        "delete_file": bool(args.delete_file),
+        "file": str(file_path) if file_path is not None else None,
+        "file_deleted": file_deleted,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        print(f"Removed model '{args.model_id}' from registry.")
+        if removed_file:
+            print(f"Deleted grid file: {removed_file}")
+        elif args.delete_file and not is_alias and file_path is not None:
+            print(f"Grid file not deleted (not found): {file_path}")
+        elif args.delete_file and is_alias:
+            print("Alias removed; no grid file was deleted.")
+    return 0
 
 
 def cmd_info(args) -> int:
@@ -724,6 +781,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--wave-range", type=_range, default=None, metavar="MIN:MAX")
     p.add_argument("--resample", type=_resample, default=None)
+    p.add_argument(
+        "--dtype",
+        type=_dtype,
+        default="float32",
+        help="storage dtype for flux_tensor (e.g. float32, float64; default: float32)",
+    )
     p.add_argument("--model-id", default=None)
     p.add_argument("--register", action="store_true")
     p.add_argument("--overwrite", action="store_true")
@@ -742,6 +805,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--overwrite", action="store_true", help="overwrite an existing model ID or file")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_register)
+
+    p = sub.add_parser("remove", help="remove a model record from the registry (optionally delete its grid file)")
+    p.add_argument("model_id")
+    p.add_argument(
+        "--delete-file",
+        "--delete-grid-file",
+        dest="delete_file",
+        action="store_true",
+        help="also delete the physical .h5 grid file on disk",
+    )
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_remove)
 
     p = sub.add_parser("info", help="show metadata, axes and parameter values of a registered grid")
     p.add_argument("model_id")

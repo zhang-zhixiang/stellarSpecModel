@@ -15,6 +15,7 @@
 | `ssm export-aria2 <save_dir\|source>` | 将未完成任务及缺失共享波长文件导出为 `aria2c -i` 清单 |
 | `ssm build <save_dir\|source>` | 将下载目录单线程安全合并为 HDF5 v2 网格 |
 | `ssm register [path]` | 注册单个 `.h5` 文件、整个目录，或 `--scan` 扫描默认目录 |
+| `ssm remove <model_id>` | 从注册表移除模型记录（可选 `--delete-file` 同时删除 `.h5` 文件） |
 | `ssm list` | 列出注册表中所有模型及其物理文件状态（严格只读） |
 | `ssm info <model_id>` | 查看已注册模型的完整元数据、网格形状与波长点数 |
 | `ssm completion <bash\|zsh>` | 输出 Bash / Zsh Tab 键补全脚本 |
@@ -92,6 +93,7 @@ ssm build <save_dir|source> [OPTIONS]
 - `-o, --output PATH`：输出 `.h5` 路径（省略时默认输出至 `~/.stellarSpecModel/grid_data/<model_id>.h5`）；
 - `--model-id ID`：自定义网格 ID（默认 `<source>_<resolution>`）；
 - `--wave-range MIN:MAX`、`--resample SPEC`：构建时裁剪/重采样（对原始文件和已预处理 `.npy` 均生效）；
+- `--dtype TYPE`：`flux_tensor` 存储精度（如 `float32`、`float64`、`float16`，默认 `float32`）；
 - `--register`：构建完成后自动注册到 `ModelRegistry`；
 - `--overwrite`：覆盖已有输出文件。
 
@@ -130,6 +132,11 @@ ssm list --kind archive
 ssm info phoenix_R10000
 ssm info phoenix_R10000 --full-axes   # 打印每个参数轴的完整节点列表
 ssm info phoenix_R10000 --json
+
+# 从注册表移除记录（默认保留硬盘上的 .h5 文件）
+ssm remove phoenix_R10000
+# 同时删除对应的 .h5 文件
+ssm remove phoenix_R10000 --delete-file
 ```
 
 ---

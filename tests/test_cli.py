@@ -114,6 +114,60 @@ def test_completion_bash_and_zsh_valid_syntax(capsys):
             assert res.returncode == 0, f"{shell} -n failed: {res.stderr}"
 
 
+def test_build_dtype_parser():
+    import argparse
+
+    from stellarSpecModel.cli import _dtype, build_parser
+
+    assert _dtype("float32") == "float32"
+    assert _dtype("float64") == "float64"
+    assert _dtype("f4") == "float32"
+    for bad in ("int32", "not_a_dtype"):
+        try:
+            _dtype(bad)
+            raise AssertionError(f"expected {bad!r} to be rejected")
+        except argparse.ArgumentTypeError:
+            pass
+
+    parser = build_parser()
+    args = parser.parse_args(["build", "phoenix", "--dtype", "float64"])
+    assert args.dtype == "float64"
+    assert parser.parse_args(["build", "phoenix"]).dtype == "float32"
+
+
+def test_cli_remove_keeps_or_deletes_grid_file(
+    tiny_grid, isolated_registry, isolated_paths, tmp_path, capsys
+):
+    grid_a = tmp_path / "grid_a.h5"
+    tiny_grid.metadata["id"] = "grid_a"
+    tiny_grid.to_hdf5(grid_a)
+    isolated_registry.register_h5(grid_a, model_id="grid_a", copy_to_grid_dir=True)
+
+    assert main(["remove", "grid_a", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["id"] == "grid_a"
+    assert payload["delete_file"] is False
+    assert payload["file_deleted"] is False
+    assert not isolated_registry.exists("grid_a")
+    assert (isolated_paths / "grids" / "grid_a.h5").is_file()
+
+    grid_b = tmp_path / "grid_b.h5"
+    tiny_grid.metadata["id"] = "grid_b"
+    tiny_grid.to_hdf5(grid_b)
+    isolated_registry.register_h5(grid_b, model_id="grid_b", copy_to_grid_dir=True)
+    copied_b = isolated_paths / "grids" / "grid_b.h5"
+    assert copied_b.is_file()
+
+    assert main(["remove", "grid_b", "--delete-file", "--json"]) == 0
+    payload_b = json.loads(capsys.readouterr().out)
+    assert payload_b["file_deleted"] is True
+    assert not isolated_registry.exists("grid_b")
+    assert not copied_b.exists()
+
+    assert main(["remove", "missing_model"]) == 1
+    assert "not found" in capsys.readouterr().err
+
+
 def test_info_shows_axis_names_ranges_and_values(
     tiny_grid, isolated_registry, isolated_paths, capsys
 ):
